@@ -1,5 +1,6 @@
 import numpy as np
 from .models import MarketSnapshot
+from .utils import get_prices_and_volumes
 
 MINIMUM_DAYS = 10
 
@@ -10,7 +11,7 @@ def compute_calculus(snapshots: list[MarketSnapshot]) -> dict:
     volume rate-of-change, and inflection point detection.
     Requires minimum 10 days of history.
     """
-    prices, volumes = _extract_series(snapshots)
+    prices, volumes = get_prices_and_volumes(snapshots)
     if len(prices) < MINIMUM_DAYS:
         raise ValueError(f"compute_calculus requires minimum {MINIMUM_DAYS} price points, got {len(prices)}")
 
@@ -57,13 +58,3 @@ def compute_calculus(snapshots: list[MarketSnapshot]) -> dict:
     }
 
 
-def _extract_series(snapshots: list[MarketSnapshot]) -> tuple[list[float], list[float]]:
-    if not snapshots:
-        return [], []
-    latest = max(snapshots, key=lambda s: s.ts)
-    if latest.price_history:
-        prices = [e["price"] for e in latest.price_history]
-        volumes = [e.get("volume", 0) for e in latest.price_history]
-        return prices, volumes
-    sorted_s = sorted(snapshots, key=lambda s: s.ts)
-    return [s.price for s in sorted_s], [s.volume for s in sorted_s]

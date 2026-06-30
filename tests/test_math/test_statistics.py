@@ -86,5 +86,5 @@ def test_compute_beta_insufficient_data():
 
 def test_insufficient_data_raises():
     prices = [100.0, 101.0]  # fewer than 5
-    with pytest.raises(ValueError, match="minimum 5"):
+    with pytest.raises(ValueError, match="≥5 price points"):
         compute_statistics(_snapshots(prices))

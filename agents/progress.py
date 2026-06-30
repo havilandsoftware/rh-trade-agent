@@ -4,10 +4,10 @@ from .base import AgentBase
 
 class Progress(AgentBase):
     def run(self, session_id: str) -> dict:
-        session = self._get_session(session_id)
+        session = self.get_session(session_id)
         trades = self._get_approved_trades(session_id)
 
-        total_pnl = self._compute_pnl(trades, session)
+        total_pnl, win_count, loss_count = self._compute_pnl(trades)
         # All mock trades use short-term rate (< 1 year holding by definition)
         short_term_pnl = max(0.0, total_pnl)
         long_term_pnl = 0.0
@@ -20,8 +20,6 @@ class Progress(AgentBase):
         after_tax_pnl = total_pnl - tax_estimate
 
         new_balance = float(session["starting_balance"]) + total_pnl
-        win_count = sum(1 for t in trades if t["action"] == "SELL" and self._was_profitable(t))
-        loss_count = sum(1 for t in trades if t["action"] == "SELL" and not self._was_profitable(t))
         blocked_count = self._count_blocked(session_id)
 
         self.client.table("rht_sessions").update({
@@ -63,10 +61,6 @@ class Progress(AgentBase):
             "target_balance": target,
         }
 
-    def _get_session(self, session_id: str) -> dict:
-        result = self.client.table("rht_sessions").select("*").eq("id", session_id).limit(1).execute()
-        return result.data[0]
-
     def _get_approved_trades(self, session_id: str) -> list[dict]:
         result = (
             self.client.table("rht_mock_trades")
@@ -78,19 +72,47 @@ class Progress(AgentBase):
         )
         return result.data or []
 
-    def _compute_pnl(self, trades: list[dict], session: dict) -> float:
-        # Simple mark-to-market: sum of (sell_price - buy_price) * shares per ticker
-        # This is a simplified model; full position tracking would require pairing buys/sells
-        pnl = 0.0
-        for trade in trades:
-            if trade["action"] == "SELL":
-                pnl += float(trade["total_value"])
-            elif trade["action"] == "BUY":
-                pnl -= float(trade["total_value"])
-        return pnl
+    def _compute_pnl(self, trades: list[dict]) -> tuple[float, int, int]:
+        """
+        FIFO pairing: match each SELL against the earliest unmatched BUY for the same ticker.
+        Open positions (BUY with no matching SELL) contribute zero realized P&L.
+        Returns (total_pnl, win_count, loss_count).
+        """
+        from collections import deque
 
-    def _was_profitable(self, sell_trade: dict) -> bool:
-        return float(sell_trade.get("total_value", 0)) > 0  # simplified
+        buy_queues: dict[str, deque] = {}
+        total_pnl = 0.0
+        win_count = 0
+        loss_count = 0
+
+        # Sort by ts so we process chronologically
+        sorted_trades = sorted(trades, key=lambda t: t.get("ts") or "")
+
+        for trade in sorted_trades:
+            ticker = trade["ticker"]
+            shares = float(trade.get("shares") or 0)
+            price = float(trade.get("price") or 0)
+
+            if trade["action"] == "BUY":
+                buy_queues.setdefault(ticker, deque()).append({"shares": shares, "price": price})
+            elif trade["action"] == "SELL":
+                queue = buy_queues.get(ticker, deque())
+                remaining_sell = shares
+                while remaining_sell > 0 and queue:
+                    buy = queue[0]
+                    matched = min(buy["shares"], remaining_sell)
+                    pnl = (price - buy["price"]) * matched
+                    total_pnl += pnl
+                    if pnl >= 0:
+                        win_count += 1
+                    else:
+                        loss_count += 1
+                    buy["shares"] -= matched
+                    remaining_sell -= matched
+                    if buy["shares"] <= 0:
+                        queue.popleft()
+
+        return total_pnl, win_count, loss_count
 
     def _count_blocked(self, session_id: str) -> int:
         result = (

@@ -1,8 +1,7 @@
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from .base import AgentBase
 from rh_math.strategies import evaluate, MultiStrategyBundle
 from rh_math.statistics import compute_statistics
-from rh_math.models import MarketSnapshot
 
 
 class Monitor(AgentBase):
@@ -12,9 +11,9 @@ class Monitor(AgentBase):
     MIN_SELL_STRATEGIES = 1
 
     def run(self, session_id: str) -> int:
-        session = self._get_session(session_id)
-        active_tickers = self._get_active_tickers(session_id)
-        all_snapshots = {t: self._get_snapshots(t) for t in active_tickers}
+        session = self.get_session(session_id)
+        active_tickers = self.get_active_tickers(session_id)
+        all_snapshots = {t: self.get_snapshots(t) for t in active_tickers}
 
         written = 0
         for ticker in active_tickers:
@@ -30,6 +29,10 @@ class Monitor(AgentBase):
             if action is None:
                 continue
 
+            # Enforce min_hold_days: don't SELL if an open BUY is too recent
+            if action == "SELL" and not self._hold_period_satisfied(session_id, ticker):
+                continue
+
             price = snapshots[-1].price if snapshots else 0.0
             balance = float(session["current_balance"])
             max_trade_value = balance * (self.config["risk_max_per_trade_pct"] / 100)
@@ -38,13 +41,12 @@ class Monitor(AgentBase):
             if shares <= 0:
                 continue
 
-            try:
-                stats = compute_statistics(snapshots)
-                sharpe = stats.get("sharpe", 0.5)
-                beta = stats.get("beta", 1.0)
-            except Exception:
-                sharpe = 0.5
-                beta = 1.0
+            # Extract Sharpe from the statistics verdict if available; block if below threshold
+            sharpe = self._extract_sharpe(bundle, snapshots)
+            if sharpe is None:
+                # Can't compute Sharpe — treat as insufficient data, skip
+                continue
+            beta = self._extract_beta(bundle)
 
             # Dominant strategy drives the rationale; all strategy verdicts recorded
             dominant = next(
@@ -93,41 +95,43 @@ class Monitor(AgentBase):
             return "SELL"
         return None
 
-    def _get_session(self, session_id: str) -> dict:
-        result = self.client.table("rht_sessions").select("*").eq("id", session_id).limit(1).execute()
-        return result.data[0]
-
-    def _get_active_tickers(self, session_id: str) -> list[str]:
+    def _hold_period_satisfied(self, session_id: str, ticker: str) -> bool:
+        """Return True if the oldest open BUY for ticker has been held ≥ min_hold_days."""
+        min_days = self.config["min_hold_days"]
+        if min_days <= 0:
+            return True
+        cutoff = (datetime.now(timezone.utc).date() - timedelta(days=min_days)).isoformat()
         result = (
-            self.client.table("rht_watchlist")
-            .select("ticker")
+            self.client.table("rht_mock_trades")
+            .select("ts")
             .eq("session_id", session_id)
-            .is_("removed_at", "null")
-            .execute()
-        )
-        return [row["ticker"] for row in (result.data or [])]
-
-    def _get_snapshots(self, ticker: str) -> list[MarketSnapshot]:
-        result = (
-            self.client.table("rht_market_snapshots")
-            .select("*")
             .eq("ticker", ticker)
-            .order("ts", desc=True)
+            .eq("action", "BUY")
+            .eq("status", "approved")
+            .eq("logically_deleted", False)
+            .lte("ts", cutoff)
             .limit(1)
             .execute()
         )
-        if not result.data:
-            return []
-        row = result.data[0]
-        return [MarketSnapshot(
-            ticker=row["ticker"],
-            ts=datetime.fromisoformat(row["ts"]),
-            price=float(row["price"] or 0),
-            volume=int(row["volume"] or 0),
-            price_history=row.get("price_history") or [],
-            sentiment=row.get("sentiment"),
-            macro=row.get("macro"),
-        )]
+        return bool(result.data)
+
+    def _extract_sharpe(self, bundle: MultiStrategyBundle, snapshots) -> float | None:
+        """Return Sharpe from the statistics verdict signals, or compute directly. None = insufficient data."""
+        for v in bundle.verdicts:
+            if v.strategy == "statistics" and "sharpe" in v.signals:
+                return float(v.signals["sharpe"])
+        # Fallback: compute directly if statistics strategy didn't run
+        try:
+            stats = compute_statistics(snapshots)
+            return stats.get("sharpe")
+        except Exception:
+            return None
+
+    def _extract_beta(self, bundle: MultiStrategyBundle) -> float:
+        for v in bundle.verdicts:
+            if v.strategy == "statistics" and "beta" in v.signals:
+                return float(v.signals["beta"])
+        return 1.0
 
 
 if __name__ == "__main__":
