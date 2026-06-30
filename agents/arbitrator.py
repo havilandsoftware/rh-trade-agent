@@ -1,5 +1,5 @@
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date, timedelta
 from .base import AgentBase
 
 LABEL_ORDER = ["LOW", "MEDIUM", "HIGH", "BLOCKED"]
@@ -58,6 +58,7 @@ class Arbitrator(AgentBase):
 
         approved_count = 0
         blocked_count = 0
+        weekly_approved = self._count_approved_this_week(session_id)
 
         for trade in pending_trades:
             signal_scores = trade.get("signal_scores") or {}
@@ -72,6 +73,18 @@ class Arbitrator(AgentBase):
                     f"All trades halted: session drawdown exceeds {self.config['risk_max_drawdown_pct']}% limit. "
                     f"Current balance: ${session['current_balance']:,.2f} vs starting ${session['starting_balance']:,.2f}."
                 )
+            elif weekly_approved >= self.config["max_trades_per_week"]:
+                label = "BLOCKED"
+                verdict = (
+                    f"Weekly trade limit reached: {weekly_approved}/{self.config['max_trades_per_week']} "
+                    f"trades approved this calendar week."
+                )
+            elif self.config["avoid_day_trading"] and self._is_day_trade(session_id, trade):
+                label = "BLOCKED"
+                verdict = (
+                    f"Day trading blocked: {trade['ticker']} already has an opposing trade today. "
+                    f"Set AVOID_DAY_TRADING=false to allow same-day round trips."
+                )
             else:
                 label = _compute_risk_label(
                     beta=beta,
@@ -84,6 +97,8 @@ class Arbitrator(AgentBase):
 
             approved = _should_approve(label, self.config["risk_min_label"]) and label != "BLOCKED"
             new_status = "approved" if approved else "blocked"
+            if approved:
+                weekly_approved += 1
 
             self.client.table("rht_mock_trades").update({
                 "risk_label": label,
@@ -117,6 +132,40 @@ class Arbitrator(AgentBase):
             .execute()
         )
         return result.data or []
+
+    def _count_approved_this_week(self, session_id: str) -> int:
+        today = date.today()
+        week_start = today - timedelta(days=today.weekday())  # Monday
+        result = (
+            self.client.table("rht_mock_trades")
+            .select("id", count="exact")
+            .eq("session_id", session_id)
+            .eq("status", "approved")
+            .eq("logically_deleted", False)
+            .gte("ts", week_start.isoformat())
+            .execute()
+        )
+        return result.count or 0
+
+    def _is_day_trade(self, session_id: str, trade: dict) -> bool:
+        """Returns True if approving this trade would create a same-day round trip."""
+        ticker = trade["ticker"]
+        action = trade["action"]
+        today = date.today()
+        result = (
+            self.client.table("rht_mock_trades")
+            .select("action")
+            .eq("session_id", session_id)
+            .eq("ticker", ticker)
+            .eq("logically_deleted", False)
+            .gte("ts", today.isoformat())
+            .execute()
+        )
+        for existing in (result.data or []):
+            existing_action = existing.get("action", "")
+            if existing_action != action:
+                return True
+        return False
 
     def _build_verdict(self, label: str, beta: float, sharpe: float, trade: dict) -> str:
         ticker = trade["ticker"]

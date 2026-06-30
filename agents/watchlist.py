@@ -1,39 +1,73 @@
 from datetime import datetime, timezone
 from .base import AgentBase
-from rh_math.signals import compute
+from rh_math.strategies import evaluate
 from rh_math.models import MarketSnapshot
 
 
 class Watchlist(AgentBase):
-    REMOVE_BELOW_SCORE = 0.3
+    # Remove if watchlist_score drops this low — multi-strategy consensus is bearish
+    REMOVE_BELOW_SCORE = 0.25
     REMOVE_AFTER_BLOCKS = 5
-    CONSECUTIVE_LOW_CYCLES = 3
+    # Remove if 2+ strategies SELL and zero strategies BUY
+    REMOVE_ON_SELL_AGREEMENT = True
 
     def run(self, session_id: str) -> dict:
         active = self._get_active(session_id)
+        all_snapshots = {entry["ticker"]: self._get_snapshots(entry["ticker"]) for entry in active}
         added = 0
         removed = 0
 
         for entry in active:
             ticker = entry["ticker"]
-            snapshots = self._get_snapshots(ticker)
+            snapshots = all_snapshots.get(ticker, [])
             if not snapshots:
                 continue
 
-            bundle = compute(ticker, snapshots)
-            score = (bundle.momentum_score + bundle.sentiment_score) / 2
+            bundle = evaluate(ticker, snapshots, all_snapshots)
 
             self.client.table("rht_watchlist").update({
-                "signal_score": round(score, 4),
+                "signal_score": round(bundle.watchlist_score, 4),
             }).eq("id", entry["id"]).execute()
 
+            # Write per-strategy breakdown as a learning for later analysis
+            strategy_breakdown = [
+                {"strategy": v.strategy, "action": v.action, "conviction": round(v.conviction, 4)}
+                for v in bundle.verdicts
+            ]
+            self.append_learning(
+                "watchlist", session_id,
+                ["strategy_votes", ticker.lower()],
+                f"{ticker} strategy breakdown: {strategy_breakdown}. "
+                f"buy={bundle.buy_count} sell={bundle.sell_count} hold={bundle.hold_count} "
+                f"watchlist_score={bundle.watchlist_score:.4f}.",
+            )
+
             block_count = self._count_recent_blocks(session_id, ticker)
-            if score < self.REMOVE_BELOW_SCORE or block_count >= self.REMOVE_AFTER_BLOCKS:
-                reason = (
-                    f"Signal score {score:.2f} below threshold {self.REMOVE_BELOW_SCORE}"
-                    if score < self.REMOVE_BELOW_SCORE
-                    else f"Arbitrator blocked {block_count} trades this session"
-                )
+
+            # Multi-strategy removal: sell agreement (≥2 SELL, 0 BUY) OR low watchlist score
+            sell_agreement = (
+                self.REMOVE_ON_SELL_AGREEMENT
+                and bundle.sell_count >= 2
+                and bundle.buy_count == 0
+            )
+            low_score = bundle.watchlist_score < self.REMOVE_BELOW_SCORE
+            too_many_blocks = block_count >= self.REMOVE_AFTER_BLOCKS
+
+            if low_score or sell_agreement or too_many_blocks:
+                if sell_agreement:
+                    reason = (
+                        f"Strategy consensus: {bundle.sell_count} strategies SELL, "
+                        f"0 BUY. Dominant: {bundle.dominant_strategy}."
+                    )
+                elif low_score:
+                    reason = (
+                        f"Watchlist score {bundle.watchlist_score:.2f} below "
+                        f"threshold {self.REMOVE_BELOW_SCORE} "
+                        f"({bundle.buy_count}B/{bundle.sell_count}S/{bundle.hold_count}H strategies)."
+                    )
+                else:
+                    reason = f"Arbitrator blocked {block_count} trades this session."
+
                 self.client.table("rht_watchlist").update({
                     "removed_at": datetime.now(timezone.utc).isoformat(),
                     "remove_reason": reason,
@@ -42,7 +76,8 @@ class Watchlist(AgentBase):
                 self.append_learning(
                     "watchlist", session_id,
                     ["removal", ticker.lower()],
-                    f"Removed {ticker} from watchlist: {reason}."
+                    f"Removed {ticker} from watchlist: {reason}. "
+                    f"Strategies: {[v.strategy + '=' + v.action for v in bundle.verdicts]}.",
                 )
                 removed += 1
 
