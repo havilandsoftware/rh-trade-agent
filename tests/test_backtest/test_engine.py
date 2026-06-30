@@ -193,8 +193,9 @@ class TestBacktestComparison:
             {"label": "a", "total_return_pct": 20.0, "max_drawdown_pct": 30.0},  # score = 20 - 15 = 5
             {"label": "b", "total_return_pct": 15.0, "max_drawdown_pct": 5.0},   # score = 15 - 2.5 = 12.5
         ]
-        winner = cmp._pick_winner(run_stats)
+        idx, winner = cmp._pick_winner(run_stats)
         assert winner["label"] == "b"
+        assert idx == 1
 
     def test_learnings_extracted(self):
         from backtest.comparison import BacktestComparison

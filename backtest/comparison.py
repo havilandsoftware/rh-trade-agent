@@ -54,8 +54,8 @@ class BacktestComparison:
             stats["label"] = label
             run_stats.append(stats)
 
-        winner = self._pick_winner(run_stats)
-        winner_id = run_ids[run_stats.index(winner)] if winner else None
+        winner_idx, winner = self._pick_winner(run_stats)
+        winner_id = run_ids[winner_idx] if winner else None
         learnings = self._extract_learnings(run_stats, strategy_variants)
 
         summary = {run["label"]: {k: v for k, v in run.items() if k != "label"} for run in run_stats}
@@ -88,20 +88,22 @@ class BacktestComparison:
         ).eq("id", run_id).limit(1).execute()
         return result.data[0] if result.data else {}
 
-    def _pick_winner(self, run_stats: list[dict]) -> dict | None:
+    def _pick_winner(self, run_stats: list[dict]) -> tuple[int, dict | None]:
         """
         Pick winner by risk-adjusted return:
         score = total_return_pct - max_drawdown_pct * 0.5
+        Returns (index_in_run_stats, winning_dict).
         """
         if not run_stats:
-            return None
+            return (-1, None)
 
         def score(r):
             ret = float(r.get("total_return_pct") or 0)
             dd = float(r.get("max_drawdown_pct") or 0)
             return ret - dd * 0.5
 
-        return max(run_stats, key=score)
+        best_idx = max(range(len(run_stats)), key=lambda i: score(run_stats[i]))
+        return (best_idx, run_stats[best_idx])
 
     def _extract_learnings(self, run_stats: list[dict], variants: list[dict]) -> list[str]:
         """
