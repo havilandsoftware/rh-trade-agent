@@ -1,7 +1,7 @@
 import pytest
 import numpy as np
 from rh_math.models import MarketSnapshot
-from rh_math.statistics import compute_statistics
+from rh_math.statistics import compute_statistics, compute_beta
 from datetime import datetime, timezone
 
 
@@ -46,10 +46,42 @@ def test_sharpe_positive_for_uptrend():
     assert result["sharpe"] > 0
 
 
-def test_beta_returns_float():
+def test_beta_defaults_to_one():
+    # Default beta is 1.0 (market neutral) until compute_beta overrides it
     prices = [100.0 + i * 0.5 for i in range(10)]
     result = compute_statistics(_snapshots(prices))
-    assert isinstance(result["beta"], float)
+    assert result["beta"] == 1.0
+
+
+def test_compute_beta_high_correlation():
+    # Identical oscillating series → beta ≈ 1.0, correlation ≈ 1.0
+    import math
+    prices = [100.0 + 5.0 * math.sin(i * 0.7) for i in range(25)]
+    ticker_snaps = _snapshots(prices)
+    market_snaps = _snapshots(prices)
+    result = compute_beta(ticker_snaps, market_snaps)
+    assert abs(result["beta"] - 1.0) < 0.01
+    assert abs(result["correlation"] - 1.0) < 0.01
+
+
+def test_compute_beta_inverse_correlation():
+    # Ticker oscillates opposite to market → negative beta, negative correlation
+    import math
+    up_prices = [100.0 + 5.0 * math.sin(i * 0.7) for i in range(25)]
+    down_prices = [100.0 - 5.0 * math.sin(i * 0.7) for i in range(25)]
+    ticker_snaps = _snapshots(down_prices)
+    market_snaps = _snapshots(up_prices)
+    result = compute_beta(ticker_snaps, market_snaps)
+    assert result["beta"] < 0
+    assert result["correlation"] < 0
+
+
+def test_compute_beta_insufficient_data():
+    # Fewer than 5 overlapping points → fallback to beta=1.0
+    prices = [100.0, 101.0]
+    result = compute_beta(_snapshots(prices), _snapshots(prices))
+    assert result["beta"] == 1.0
+    assert result["correlation"] == 0.0
 
 
 def test_insufficient_data_raises():

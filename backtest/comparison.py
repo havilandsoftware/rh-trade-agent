@@ -68,6 +68,9 @@ class BacktestComparison:
             "learnings": learnings,
         }).execute()
 
+        # Persist learnings into agent memory so live agents can consume them
+        self._persist_learnings(name, learnings, winner)
+
         print(f"\n[comparison] '{name}' complete.")
         print(f"  Winner: {winner['label'] if winner else 'none'}")
         print("  Learnings:")
@@ -104,6 +107,35 @@ class BacktestComparison:
 
         best_idx = max(range(len(run_stats)), key=lambda i: score(run_stats[i]))
         return (best_idx, run_stats[best_idx])
+
+    def _persist_learnings(self, comparison_name: str, learnings: list[str], winner: dict | None):
+        """Write extracted learnings to rht_agent_memory and memory/learnings.md."""
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        for learning in learnings:
+            try:
+                self.client.table("rht_agent_memory").insert({
+                    "agent_name": "backtest_comparison",
+                    "memory_type": "learning",
+                    "content": f"[{comparison_name}] {learning}",
+                    "session_id": None,  # cross-session — survives resets
+                    "tags": ["backtest", "strategy_learning"],
+                }).execute()
+            except Exception:
+                pass
+
+        # Also append to the flat learnings.md for agent base injection
+        try:
+            stamp = now.strftime("%Y-%m-%d %H:%M")
+            winner_label = winner["label"] if winner else "none"
+            with open("memory/learnings.md", "a") as f:
+                f.write(f"\n## {stamp} | backtest_comparison | session:None\n")
+                f.write(f"**tags:** [backtest, strategy_learning]\n")
+                f.write(f"Comparison '{comparison_name}' complete. Winner: {winner_label}.\n")
+                for l in learnings:
+                    f.write(f"- {l}\n")
+        except OSError:
+            pass
 
     def _extract_learnings(self, run_stats: list[dict], variants: list[dict]) -> list[str]:
         """
