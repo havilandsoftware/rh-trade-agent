@@ -3,6 +3,7 @@ from .models import MarketSnapshot, SignalBundle
 from .statistics import compute_statistics, MINIMUM_DAYS as STATS_MIN
 from .calculus import compute_calculus, MINIMUM_DAYS as CALC_MIN
 from .linear_algebra import compute_linear_algebra, MINIMUM_TICKERS, MINIMUM_DAYS as LA_MIN
+from .indicators import compute_indicators, MINIMUM_DAYS as IND_MIN
 
 
 def compute(
@@ -53,12 +54,22 @@ def compute(
         except ValueError:
             pass
 
+    ind = None
+    if n_days >= IND_MIN:
+        try:
+            ind = compute_indicators(prices)
+            applied.append("indicators")
+        except Exception:
+            pass
+
     data_quality = "full" if "linear_algebra" in applied else ("partial" if "calculus" in applied else "partial")
 
-    momentum_score = _normalize_momentum(calc["momentum"] if calc else 0.0, stats["rolling_std"])
+    base_momentum = _normalize_momentum(calc["momentum"] if calc else 0.0, stats["rolling_std"])
+    # Blend indicator signal into momentum score when available (25% weight)
+    momentum_score = _blend_indicator_momentum(base_momentum, ind)
     volatility_score = _normalize_volatility(stats["rolling_std"], stats["rolling_mean"])
     sentiment_score = _sentiment_score(snapshots)
-    dominant_signal = _dominant_signal(stats["z_score"], calc)
+    dominant_signal = _dominant_signal(stats["z_score"], calc, ind)
 
     return SignalBundle(
         ticker=ticker,
@@ -69,7 +80,7 @@ def compute(
         z_score=stats["z_score"],
         beta=stats["beta"],
         dominant_signal=dominant_signal,
-        explanation=_explain(dominant_signal, stats, calc),
+        explanation=_explain(dominant_signal, stats, calc, ind),
         data_quality=data_quality,
         applied_modules=applied,
     )
@@ -107,36 +118,58 @@ def _sentiment_score(snapshots: list[MarketSnapshot]) -> float:
     return 0.5  # neutral when no sentiment data
 
 
-def _dominant_signal(z_score: float, calc: dict | None) -> str:
+def _blend_indicator_momentum(base_momentum: float, ind: dict | None) -> float:
+    """
+    Blend the base momentum score with the indicator signal (25% weight).
+    indicator_signal: bullish → nudge toward 1.0, bearish → nudge toward 0.0.
+    """
+    if not ind:
+        return base_momentum
+    ind_signal = ind.get("indicator_signal", "neutral")
+    if ind_signal == "bullish":
+        ind_score = 0.75
+    elif ind_signal == "bearish":
+        ind_score = 0.25
+    else:
+        ind_score = 0.5
+    return float(np.clip(0.75 * base_momentum + 0.25 * ind_score, 0.0, 1.0))
+
+
+def _dominant_signal(z_score: float, calc: dict | None, ind: dict | None = None) -> str:
     # Strong price extremes take top priority
     if z_score > 2.0:
         return "overbought"
     if z_score < -2.0:
         return "oversold"
+    # When indicators agree on a reversal via RSI extremes, trust them
+    if ind and calc and calc["inflection_detected"]:
+        rsi = ind.get("rsi", 50)
+        if rsi > 70 or rsi < 30:
+            return "reversal"
     # Clear directional momentum beats reversal when momentum magnitude is
-    # meaningful (>= 0.1 rolling_std proxy — use z_score as proxy for strength).
-    # Only label reversal when momentum is weak so inflection is the dominant feature.
+    # meaningful. Only label reversal when inflection present AND momentum weak.
     if calc:
         momentum_magnitude = abs(calc["momentum"])
-        # Inflection + weak momentum = genuine reversal signal
         if calc["inflection_detected"] and momentum_magnitude < 0.5:
             return "reversal"
-        # Otherwise directional momentum wins
         return "momentum_up" if calc["momentum"] > 0 else "momentum_down"
     return "neutral"
 
 
-def _explain(dominant_signal: str, stats: dict, calc: dict | None) -> str:
+def _explain(dominant_signal: str, stats: dict, calc: dict | None, ind: dict | None = None) -> str:
     z = stats["z_score"]
     momentum_str = f"momentum {calc['momentum']:+.3f}" if calc else ""
+    ind_note = ""
+    if ind:
+        ind_note = f" RSI={ind['rsi']:.0f}, MACD hist={ind['histogram']:+.3f}."
     if dominant_signal == "reversal":
-        return f"Momentum inflection detected — possible trend reversal. Z-score: {z:.2f}."
+        return f"Momentum inflection detected — possible trend reversal. Z-score: {z:.2f}.{ind_note}"
     if dominant_signal == "overbought":
-        return f"Price is {z:.1f} std devs above rolling mean — overbought territory."
+        return f"Price is {z:.1f} std devs above rolling mean — overbought territory.{ind_note}"
     if dominant_signal == "oversold":
-        return f"Price is {abs(z):.1f} std devs below rolling mean — oversold territory."
+        return f"Price is {abs(z):.1f} std devs below rolling mean — oversold territory.{ind_note}"
     if dominant_signal == "momentum_up":
-        return f"Positive momentum ({momentum_str}), z-score {z:.2f}."
+        return f"Positive momentum ({momentum_str}), z-score {z:.2f}.{ind_note}"
     if dominant_signal == "momentum_down":
-        return f"Negative momentum ({momentum_str}), z-score {z:.2f}."
-    return f"No dominant signal. Z-score {z:.2f}, rolling std {stats['rolling_std']:.3f}."
+        return f"Negative momentum ({momentum_str}), z-score {z:.2f}.{ind_note}"
+    return f"No dominant signal. Z-score {z:.2f}, rolling std {stats['rolling_std']:.3f}.{ind_note}"
