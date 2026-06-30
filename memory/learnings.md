@@ -11,3 +11,27 @@ Format:
 ---
 ## System initialized
 This file was created on first setup. No learnings yet.
+
+## 2026-06-30 18:32 | system | session:new-uuid
+**tags:** [reset]
+Session reset. Previous session: old-uuid. New balance: $5,000.00.
+
+## 2026-06-30 18:32 | system | session:new-uuid
+**tags:** [reset]
+Session reset. Previous session: old-uuid. New balance: $5,000.00.
+
+## 2026-06-30 18:33 | system | session:new-uuid
+**tags:** [reset]
+Session reset. Previous session: old-uuid. New balance: $5,000.00.
+
+## 2026-06-30 18:33 | system | session:new-uuid
+**tags:** [reset]
+Session reset. Previous session: old-uuid. New balance: $5,000.00.
+
+## 2026-06-30 18:39 | system | session:new-uuid
+**tags:** [reset]
+Session reset. Previous session: old-uuid. New balance: $5,000.00.
+
+## 2026-06-30 18:39 | system | session:new-uuid
+**tags:** [reset]
+Session reset. Previous session: old-uuid. New balance: $5,000.00.
