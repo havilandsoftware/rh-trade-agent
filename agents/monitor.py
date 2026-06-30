@@ -1,12 +1,13 @@
 from datetime import datetime, timezone
 from .base import AgentBase
 from rh_math.signals import compute
+from rh_math.statistics import compute_statistics
 from rh_math.models import MarketSnapshot
 from dataclasses import asdict
 
 
 class Monitor(AgentBase):
-    MIN_MOMENTUM_TO_BUY = 0.6
+    MIN_MOMENTUM_TO_BUY = 0.55  # ~0.3σ positive momentum — meaningful directional signal
     MAX_MOMENTUM_TO_SELL = 0.35
 
     def run(self, session_id: str) -> int:
@@ -36,6 +37,12 @@ class Monitor(AgentBase):
             if shares <= 0:
                 continue
 
+            try:
+                stats = compute_statistics(snapshots)
+                sharpe = stats.get("sharpe", 0.5)
+            except Exception:
+                sharpe = 0.5
+
             self.client.table("rht_mock_trades").insert({
                 "session_id": session_id,
                 "ticker": ticker,
@@ -50,7 +57,7 @@ class Monitor(AgentBase):
                     "z_score": bundle.z_score,
                     "beta": bundle.beta,
                     "dominant_signal": bundle.dominant_signal,
-                    "sharpe": 0.0,  # populated by statistics module if available
+                    "sharpe": sharpe,
                 },
                 "status": "pending_review",
                 "logically_deleted": False,

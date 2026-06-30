@@ -23,7 +23,9 @@ def compute_statistics(snapshots: list[MarketSnapshot]) -> dict:
     z_score = (prices_arr[-1] - rolling_mean) / rolling_std if rolling_std > 0 else 0.0
 
     returns = np.diff(prices_arr) / prices_arr[:-1]
-    sharpe = float(np.mean(returns) / np.std(returns, ddof=1)) if len(returns) > 1 and np.std(returns, ddof=1) > 0 else 0.0
+    # Annualized Sharpe (daily returns × √252) for comparability with RISK_MIN_SHARPE
+    daily_std = float(np.std(returns, ddof=1)) if len(returns) > 1 else 0.0
+    sharpe = float(np.mean(returns) / daily_std * np.sqrt(252)) if daily_std > 0 else 0.0
 
     # Beta: approximated as variance ratio (no external SPY data in this call)
     # Full beta vs SPY is computed in signals.py when macro data is available
