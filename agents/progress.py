@@ -8,6 +8,17 @@ class Progress(AgentBase):
         trades = self._get_approved_trades(session_id)
 
         total_pnl = self._compute_pnl(trades, session)
+        # All mock trades use short-term rate (< 1 year holding by definition)
+        short_term_pnl = max(0.0, total_pnl)
+        long_term_pnl = 0.0
+        tax_estimate = round(
+            short_term_pnl * (
+                self.config["tax_short_term_rate"] + self.config["tax_state_rate"]
+            ),
+            2,
+        )
+        after_tax_pnl = total_pnl - tax_estimate
+
         new_balance = float(session["starting_balance"]) + total_pnl
         win_count = sum(1 for t in trades if t["action"] == "SELL" and self._was_profitable(t))
         loss_count = sum(1 for t in trades if t["action"] == "SELL" and not self._was_profitable(t))
@@ -18,6 +29,11 @@ class Progress(AgentBase):
         }).eq("id", session_id).execute()
 
         market_context = self._get_macro_context()
+
+        # Goal progress toward target balance
+        target = self.config["target_balance"]
+        pct_to_goal = round(new_balance / target * 100, 2) if target > 0 else 0.0
+
         self.client.table("rht_progress_snapshots").insert({
             "session_id": session_id,
             "balance": round(new_balance, 2),
@@ -26,6 +42,9 @@ class Progress(AgentBase):
             "loss_count": loss_count,
             "blocked_count": blocked_count,
             "market_context": market_context,
+            "tax_estimate": tax_estimate,
+            "short_term_pnl": round(short_term_pnl, 2),
+            "long_term_pnl": round(long_term_pnl, 2),
         }).execute()
 
         self._check_milestones(session_id, trades, win_count, loss_count, new_balance, float(session["starting_balance"]))
@@ -33,9 +52,15 @@ class Progress(AgentBase):
         return {
             "balance": new_balance,
             "total_pnl": total_pnl,
+            "after_tax_pnl": after_tax_pnl,
+            "tax_estimate": tax_estimate,
+            "short_term_pnl": short_term_pnl,
+            "long_term_pnl": long_term_pnl,
             "win_count": win_count,
             "loss_count": loss_count,
             "blocked_count": blocked_count,
+            "pct_to_goal": pct_to_goal,
+            "target_balance": target,
         }
 
     def _get_session(self, session_id: str) -> dict:

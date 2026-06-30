@@ -23,6 +23,17 @@ class AgentBase:
             "risk_min_sharpe": float(os.getenv("RISK_MIN_SHARPE", 0.5)),
             "risk_min_label": os.getenv("RISK_MIN_LABEL_TO_APPROVE", "HIGH"),
             "sentiment_refresh_hours": int(os.getenv("SENTIMENT_REFRESH_HOURS", 2)),
+            # Trading frequency / compliance
+            "avoid_day_trading": os.getenv("AVOID_DAY_TRADING", "true").lower() == "true",
+            "max_trades_per_week": int(os.getenv("MAX_TRADES_PER_WEEK", 10)),
+            "min_hold_days": int(os.getenv("MIN_HOLD_DAYS", 1)),
+            # Capital gains tax rates
+            "tax_short_term_rate": float(os.getenv("TAX_SHORT_TERM_RATE", 0.37)),
+            "tax_long_term_rate": float(os.getenv("TAX_LONG_TERM_RATE", 0.20)),
+            "tax_state_rate": float(os.getenv("TAX_STATE_RATE", 0.05)),
+            # $1M goal configuration
+            "target_balance": float(os.getenv("TARGET_BALANCE", 1_000_000)),
+            "target_years": int(os.getenv("TARGET_YEARS", 5)),
         }
         self.learnings = self._load_learnings()
         self.instructions = self._load_instructions()

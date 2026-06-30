@@ -82,3 +82,38 @@ def _extract_prices(snapshots: list[MarketSnapshot]) -> list[float]:
     if latest.price_history:
         return [entry["price"] for entry in latest.price_history]
     return [s.price for s in sorted(snapshots, key=lambda s: s.ts)]
+
+
+def compute_beta(
+    ticker_snapshots: list[MarketSnapshot],
+    market_snapshots: list[MarketSnapshot],
+) -> dict:
+    """
+    Compute proper beta (cov(ticker, market) / var(market)) and Pearson correlation.
+    Requires ≥5 overlapping price points. Falls back to beta=1.0, correlation=0.0.
+    """
+    ticker_prices = _extract_prices(ticker_snapshots)
+    market_prices = _extract_prices(market_snapshots)
+
+    min_len = min(len(ticker_prices), len(market_prices))
+    if min_len < MINIMUM_DAYS:
+        return {"beta": 1.0, "correlation": 0.0}
+
+    t_ret = np.diff(np.array(ticker_prices[-min_len:], dtype=float))
+    m_ret = np.diff(np.array(market_prices[-min_len:], dtype=float))
+
+    m_var = float(np.var(m_ret, ddof=1))
+    if m_var == 0:
+        return {"beta": 1.0, "correlation": 0.0}
+
+    cov = float(np.cov(t_ret, m_ret)[0, 1])
+    beta = cov / m_var
+
+    t_std = float(np.std(t_ret, ddof=1))
+    m_std = float(np.std(m_ret, ddof=1))
+    correlation = cov / (t_std * m_std) if t_std > 0 and m_std > 0 else 0.0
+
+    return {
+        "beta": round(float(beta), 4),
+        "correlation": round(float(np.clip(correlation, -1.0, 1.0)), 4),
+    }
