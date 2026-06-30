@@ -1,6 +1,6 @@
 import numpy as np
 from .models import MarketSnapshot, SignalBundle
-from .statistics import compute_statistics, MINIMUM_DAYS as STATS_MIN
+from .statistics import compute_statistics, compute_beta, MINIMUM_DAYS as STATS_MIN
 from .calculus import compute_calculus, MINIMUM_DAYS as CALC_MIN
 from .linear_algebra import compute_linear_algebra, MINIMUM_TICKERS, MINIMUM_DAYS as LA_MIN
 from .indicators import compute_indicators, MINIMUM_DAYS as IND_MIN
@@ -36,6 +36,15 @@ def compute(
 
     stats = compute_statistics(snapshots)
     applied.append("statistics")
+
+    # Override beta/correlation with proper SPY-relative computation when available
+    market_tickers = ("SPY", "QQQ", "IWM")
+    for mkt in market_tickers:
+        if all_snapshots and mkt in all_snapshots and ticker != mkt:
+            beta_data = compute_beta(snapshots, all_snapshots[mkt])
+            stats["beta"] = beta_data["beta"]
+            stats["correlation"] = beta_data["correlation"]
+            break
 
     calc = None
     if n_days >= CALC_MIN:

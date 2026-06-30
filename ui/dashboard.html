@@ -12,13 +12,14 @@
   h2 { font-size: 0.85rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #64748b; margin-bottom: 0.5rem; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 1rem; }
   .card { background: #1e2330; border-radius: 0.5rem; padding: 1rem; overflow-x: auto; }
+  .card.wide { grid-column: span 2; }
   .balance { font-size: 2rem; font-weight: 700; }
   .up { color: #22c55e; }
   .down { color: #ef4444; }
   .neutral { color: #94a3b8; }
   table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
   th { text-align: left; color: #64748b; padding: 0.25rem 0.5rem; border-bottom: 1px solid #2d3748; }
-  td { padding: 0.25rem 0.5rem; border-bottom: 1px solid #1a202c; }
+  td { padding: 0.25rem 0.5rem; border-bottom: 1px solid #1a202c; vertical-align: top; }
   .badge { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 0.25rem; font-size: 0.7rem; font-weight: 600; }
   .badge-low { background: #14532d; color: #86efac; }
   .badge-medium { background: #78350f; color: #fcd34d; }
@@ -26,10 +27,18 @@
   .badge-blocked { background: #450a0a; color: #fca5a5; }
   .badge-buy { background: #14532d; color: #86efac; }
   .badge-sell { background: #450a0a; color: #fca5a5; }
+  .badge-approved { background: #1e3a5f; color: #93c5fd; }
+  .badge-pending { background: #2d2d00; color: #fde68a; }
+  .badge-bullish { background: #14532d; color: #86efac; }
+  .badge-bearish { background: #450a0a; color: #fca5a5; }
+  .badge-neutral { background: #1e293b; color: #94a3b8; }
   .strip { display: flex; gap: 1rem; flex-wrap: wrap; }
   .strip-item { background: #0f1117; border-radius: 0.375rem; padding: 0.4rem 0.75rem; font-size: 0.8rem; }
   svg.chart { width: 100%; height: 80px; }
   #refresh-ts { font-size: 0.7rem; color: #475569; margin-top: 0.25rem; }
+  .sub { font-size: 0.7rem; color: #64748b; }
+  .ind-row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.2rem; }
+  .ind-chip { background: #0f1117; border-radius: 0.25rem; padding: 0.1rem 0.35rem; font-size: 0.68rem; }
 </style>
 </head>
 <body>
@@ -41,10 +50,31 @@
   <div class="card" id="card-pnl"><h2>P&amp;L Chart</h2><svg class="chart" id="pnl-chart"></svg></div>
   <div class="card" id="card-stats"><h2>Trade Stats</h2><p class="neutral">Loading…</p></div>
   <div class="card" id="card-macro"><h2>Market Context</h2><div class="strip" id="macro-strip">Loading…</div></div>
-  <div class="card" id="card-watchlist"><h2>Active Watchlist</h2><table id="watchlist-table"><thead><tr><th>Ticker</th><th>Score</th><th>Price</th></tr></thead><tbody></tbody></table></div>
-  <div class="card" id="card-trades"><h2>Recent Trades</h2><table id="trades-table"><thead><tr><th>Ticker</th><th>Action</th><th>Shares</th><th>Price</th><th>Risk</th><th>Status</th></tr></thead><tbody></tbody></table></div>
-  <div class="card" id="card-blocks"><h2>Arbitrator Block Log</h2><table id="blocks-table"><thead><tr><th>Ticker</th><th>Verdict</th><th>Time</th></tr></thead><tbody></tbody></table></div>
-  <div class="card" id="card-learnings"><h2>Recent Learnings</h2><div id="learnings-list"></div></div>
+  <div class="card" id="card-watchlist"><h2>Active Watchlist</h2>
+    <table id="watchlist-table">
+      <thead><tr><th>Ticker</th><th>Signal</th><th>RSI</th><th>MACD</th><th>Beta</th><th>Price</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="card" id="card-trades"><h2>Recent Trades</h2>
+    <table id="trades-table">
+      <thead><tr><th>Ticker</th><th>Action</th><th>Shares</th><th>Price</th><th>Momentum</th><th>Risk</th><th>Status</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="card" id="card-blocks"><h2>Arbitrator Block Log</h2>
+    <table id="blocks-table">
+      <thead><tr><th>Ticker</th><th>Verdict</th><th>Time</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="card" id="card-backtest"><h2>Backtest Results</h2>
+    <table id="backtest-table">
+      <thead><tr><th>Name</th><th>Return</th><th>Win%</th><th>Drawdown</th><th>Trades</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="card wide" id="card-learnings"><h2>Strategy Learnings</h2><div id="learnings-list"></div></div>
 </div>
 
 <script>
@@ -59,12 +89,19 @@ async function query(table, params = '') {
   return res.json()
 }
 
-function badge(label) {
-  const cls = { LOW: 'badge-low', MEDIUM: 'badge-medium', HIGH: 'badge-high', BLOCKED: 'badge-blocked', BUY: 'badge-buy', SELL: 'badge-sell' }[label] || ''
-  return `<span class="badge ${cls}">${label}</span>`
+function badge(label, extra = '') {
+  const key = (label || '').toUpperCase()
+  const cls = {
+    LOW: 'badge-low', MEDIUM: 'badge-medium', HIGH: 'badge-high', BLOCKED: 'badge-blocked',
+    BUY: 'badge-buy', SELL: 'badge-sell', APPROVED: 'badge-approved',
+    PENDING_REVIEW: 'badge-pending', BULLISH: 'badge-bullish', BEARISH: 'badge-bearish',
+    NEUTRAL: 'badge-neutral'
+  }[key] || ''
+  return `<span class="badge ${cls} ${extra}">${label || '—'}</span>`
 }
 
 function colorClass(v) { return v > 0 ? 'up' : v < 0 ? 'down' : 'neutral' }
+function fmt(v, digits = 2) { return v != null ? Number(v).toFixed(digits) : '—' }
 
 function drawChart(data) {
   if (!data.length) return
@@ -86,7 +123,10 @@ function drawChart(data) {
 
 async function refresh() {
   const sessions = await query('rht_sessions', '?status=eq.active&order=started_at.desc&limit=1')
-  if (!sessions.length) return
+  if (!sessions.length) {
+    document.querySelector('#card-balance .balance').textContent = 'No active session'
+    return
+  }
   const session = sessions[0]
 
   // Balance
@@ -103,50 +143,102 @@ async function refresh() {
   const latest = snapshots[snapshots.length - 1]
   if (latest) {
     document.querySelector('#card-stats p').innerHTML =
-      `Wins: <span class="up">${latest.win_count}</span> &nbsp; Losses: <span class="down">${latest.loss_count}</span> &nbsp; Blocked: <span class="neutral">${latest.blocked_count}</span>`
+      `Wins: <span class="up">${latest.win_count ?? 0}</span> &nbsp;` +
+      `Losses: <span class="down">${latest.loss_count ?? 0}</span> &nbsp;` +
+      `Blocked: <span class="neutral">${latest.blocked_count ?? 0}</span>`
   }
 
   // Macro strip
   const macroSnaps = await query('rht_market_snapshots', '?ticker=eq.SPY&order=ts.desc&limit=1')
   if (macroSnaps.length && macroSnaps[0].macro) {
     const m = macroSnaps[0].macro
-    document.getElementById('macro-strip').innerHTML = [
-      `<div class="strip-item">SPY <span class="${colorClass(m.spy_change)}">${(m.spy_change*100).toFixed(2)}%</span></div>`,
-      `<div class="strip-item">QQQ <span class="${colorClass(m.qqq_change)}">${(m.qqq_change*100).toFixed(2)}%</span></div>`,
-      `<div class="strip-item">VIX <span class="neutral">${Number(m.vix).toFixed(1)}</span></div>`,
-    ].join('')
+    const items = []
+    if (m.spy_change != null) items.push(`<div class="strip-item">SPY <span class="${colorClass(m.spy_change)}">${(m.spy_change*100).toFixed(2)}%</span></div>`)
+    if (m.qqq_change != null) items.push(`<div class="strip-item">QQQ <span class="${colorClass(m.qqq_change)}">${(m.qqq_change*100).toFixed(2)}%</span></div>`)
+    if (m.vix != null) items.push(`<div class="strip-item">VIX <span class="neutral">${Number(m.vix).toFixed(1)}</span></div>`)
+    document.getElementById('macro-strip').innerHTML = items.join('') || '<span class="neutral">No macro data</span>'
+  } else {
+    document.getElementById('macro-strip').innerHTML = '<span class="neutral">No macro data</span>'
   }
 
-  // Watchlist
+  // Watchlist with indicator scores
   const wl = await query('rht_watchlist', `?session_id=eq.${session.id}&removed_at=is.null`)
   const wlBody = document.querySelector('#watchlist-table tbody')
   wlBody.innerHTML = ''
   for (const row of wl) {
-    const snap = await query('rht_market_snapshots', `?ticker=eq.${row.ticker}&order=ts.desc&limit=1`)
-    const price = snap.length ? `$${Number(snap[0].price).toFixed(2)}` : '—'
+    const snaps = await query('rht_market_snapshots', `?ticker=eq.${row.ticker}&order=ts.desc&limit=1`)
+    const snap = snaps[0]
+    const price = snap ? `$${Number(snap.price).toFixed(2)}` : '—'
+    // Try to get latest indicator scores from signal_scores in recent trades
+    const tradeRows = await query('rht_mock_trades', `?session_id=eq.${session.id}&ticker=eq.${row.ticker}&logically_deleted=eq.false&order=ts.desc&limit=1`)
+    const sig = tradeRows[0]?.signal_scores || {}
+    const indRows = await query('rht_mock_trades', `?session_id=eq.${session.id}&ticker=eq.${row.ticker}&logically_deleted=eq.false&order=ts.desc&limit=1`)
+    const indSig = tradeRows[0]?.indicator_scores || {}
+    const rsi = indSig.rsi != null ? Number(indSig.rsi).toFixed(0) : (sig.rsi != null ? Number(sig.rsi).toFixed(0) : '—')
+    const macdH = indSig.histogram != null ? Number(indSig.histogram).toFixed(2) : '—'
+    const beta = sig.beta != null ? Number(sig.beta).toFixed(2) : '—'
+    const domSignal = sig.dominant_signal || '—'
+    const sigBadge = domSignal === '—' ? '—' : badge(domSignal.replace(/_/g,' '), '')
     const tr = document.createElement('tr')
-    tr.innerHTML = `<td>${row.ticker}</td><td>${row.signal_score ?? '—'}</td><td>${price}</td>`
+    tr.innerHTML = `<td><b>${row.ticker}</b></td><td>${sigBadge}</td><td>${rsi}</td><td>${macdH}</td><td>${beta}</td><td>${price}</td>`
     wlBody.appendChild(tr)
   }
 
-  // Recent trades
+  // Recent trades with momentum score
   const trades = await query('rht_mock_trades', `?session_id=eq.${session.id}&logically_deleted=eq.false&order=ts.desc&limit=20`)
   const tradesBody = document.querySelector('#trades-table tbody')
-  tradesBody.innerHTML = trades.map(t =>
-    `<tr><td>${t.ticker}</td><td>${badge(t.action)}</td><td>${t.shares}</td><td>$${Number(t.price).toFixed(2)}</td><td>${badge(t.risk_label || '—')}</td><td>${badge(t.status)}</td></tr>`
-  ).join('')
+  tradesBody.innerHTML = trades.map(t => {
+    const sig = t.signal_scores || {}
+    const mom = sig.momentum_score != null ? Number(sig.momentum_score).toFixed(3) : '—'
+    const momCls = sig.momentum_score > 0.55 ? 'up' : sig.momentum_score < 0.45 ? 'down' : 'neutral'
+    return `<tr>
+      <td><b>${t.ticker}</b></td>
+      <td>${badge(t.action)}</td>
+      <td>${t.shares}</td>
+      <td>$${Number(t.price).toFixed(2)}</td>
+      <td><span class="${momCls}">${mom}</span></td>
+      <td>${badge(t.risk_label || '—')}</td>
+      <td>${badge(t.status)}</td>
+    </tr>`
+  }).join('')
 
   // Block log
   const blocked = await query('rht_mock_trades', `?session_id=eq.${session.id}&status=eq.blocked&logically_deleted=eq.false&order=ts.desc&limit=10`)
   const blocksBody = document.querySelector('#blocks-table tbody')
   blocksBody.innerHTML = blocked.map(t =>
-    `<tr><td>${t.ticker}</td><td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${t.arbitrator_verdict}">${t.arbitrator_verdict || '—'}</td><td style="font-size:0.7rem">${new Date(t.ts).toLocaleTimeString()}</td></tr>`
+    `<tr>
+      <td>${t.ticker}</td>
+      <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${t.arbitrator_verdict || ''}">${t.arbitrator_verdict || '—'}</td>
+      <td class="sub">${new Date(t.ts).toLocaleTimeString()}</td>
+    </tr>`
   ).join('')
 
-  // Learnings
-  const learnings = await query('rht_agent_memory', '?memory_type=eq.learning&order=created_at.desc&limit=10')
+  // Backtest results
+  const btRuns = await query('rht_backtest_runs', '?status=eq.complete&order=created_at.desc&limit=10')
+  const btBody = document.querySelector('#backtest-table tbody')
+  btBody.innerHTML = btRuns.map(r => {
+    const ret = r.total_return_pct != null ? Number(r.total_return_pct) : null
+    const retStr = ret != null ? `<span class="${colorClass(ret)}">${ret >= 0 ? '+' : ''}${ret.toFixed(2)}%</span>` : '—'
+    const winRate = r.win_rate_pct != null ? `${Number(r.win_rate_pct).toFixed(1)}%` : '—'
+    const dd = r.max_drawdown_pct != null ? `<span class="down">${Number(r.max_drawdown_pct).toFixed(1)}%</span>` : '—'
+    const shortName = (r.name || '').length > 30 ? (r.name || '').slice(0, 28) + '…' : (r.name || '—')
+    return `<tr>
+      <td title="${r.name || ''}">${shortName}</td>
+      <td>${retStr}</td>
+      <td>${winRate}</td>
+      <td>${dd}</td>
+      <td>${r.total_trades ?? '—'}</td>
+    </tr>`
+  }).join('') || '<tr><td colspan="5" class="neutral" style="text-align:center">No backtest runs yet</td></tr>'
+
+  // Learnings (live + backtest)
+  const learnings = await query('rht_agent_memory', '?memory_type=eq.learning&order=created_at.desc&limit=15')
   document.getElementById('learnings-list').innerHTML = learnings.map(l =>
-    `<div style="margin-bottom:0.5rem;font-size:0.8rem"><span style="color:#64748b">${l.agent_name}</span> — ${l.content}</div>`
+    `<div style="margin-bottom:0.5rem;font-size:0.8rem">
+      <span class="sub">${l.agent_name}</span>
+      ${l.ticker ? `<span class="badge badge-neutral" style="margin-left:4px">${l.ticker}</span>` : ''}
+      — ${l.content}
+    </div>`
   ).join('') || '<p class="neutral">No learnings yet.</p>'
 
   document.getElementById('refresh-ts').textContent = `Last updated: ${new Date().toLocaleTimeString()}`
