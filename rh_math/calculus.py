@@ -28,12 +28,20 @@ def compute_calculus(snapshots: list[MarketSnapshot]) -> dict:
     else:
         acceleration = 0.0
 
-    # Inflection: momentum sign changed anywhere in the series
-    # Check the whole returns array for a sign change (positive to negative or vice versa)
+    # Inflection: meaningful momentum reversal in the recent window (last 7 bars).
+    # Requires (a) sign change in recent returns AND (b) the peak-to-trough
+    # magnitude of the reversal exceeds 0.3 std devs of the full return series.
+    # Using 7 bars catches reversals that peaked a few days ago.
     inflection_detected = False
-    if len(returns) >= 2:
-        signs = np.sign(returns)
-        inflection_detected = bool(np.any(np.diff(signs) != 0))
+    window = min(7, len(returns))
+    if window >= 3:
+        recent = returns[-window:]
+        signs = np.sign(recent)
+        sign_changed = bool(np.any(np.diff(signs) != 0))
+        global_std = float(np.std(returns, ddof=1)) if len(returns) > 1 else 0.0
+        peak_to_trough = float(np.max(recent) - np.min(recent))
+        significant = peak_to_trough > 0.3 * global_std if global_std > 0 else False
+        inflection_detected = sign_changed and significant
 
     # Volume rate of change: last vs prior period
     if len(volumes_arr) >= 2 and volumes_arr[-2] > 0:

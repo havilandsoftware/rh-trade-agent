@@ -108,16 +108,21 @@ def _sentiment_score(snapshots: list[MarketSnapshot]) -> float:
 
 
 def _dominant_signal(z_score: float, calc: dict | None) -> str:
-    if calc and calc["inflection_detected"]:
-        return "reversal"
+    # Strong price extremes take top priority
     if z_score > 2.0:
         return "overbought"
     if z_score < -2.0:
         return "oversold"
-    if calc and calc["momentum"] > 0:
-        return "momentum_up"
-    if calc and calc["momentum"] < 0:
-        return "momentum_down"
+    # Clear directional momentum beats reversal when momentum magnitude is
+    # meaningful (>= 0.1 rolling_std proxy — use z_score as proxy for strength).
+    # Only label reversal when momentum is weak so inflection is the dominant feature.
+    if calc:
+        momentum_magnitude = abs(calc["momentum"])
+        # Inflection + weak momentum = genuine reversal signal
+        if calc["inflection_detected"] and momentum_magnitude < 0.5:
+            return "reversal"
+        # Otherwise directional momentum wins
+        return "momentum_up" if calc["momentum"] > 0 else "momentum_down"
     return "neutral"
 
 
