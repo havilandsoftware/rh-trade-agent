@@ -1,30 +1,37 @@
 """
 Multi-strategy signal synthesis.
 
-Each math module produces an independent Strategy verdict with its own
-action recommendation and conviction score. The watchlist and monitor
-agents consume these verdicts to make decisions that reflect the full
-diversity of analytical approaches rather than a single blended number.
+Each math module produces an independent StrategyVerdict with its own action and
+conviction score.  The Watchlist agent uses agreement count and watchlist_score for
+add/remove decisions.  The Monitor agent uses the highest-conviction verdict to
+determine action type and size — different strategies fire on different market regimes.
 
 Strategies:
-  StatisticsStrategy  — mean-reversion / z-score based
-  CalcusStrategy      — momentum and acceleration (first/second derivative)
-  IndicatorStrategy   — RSI, MACD, Bollinger Bands consensus
-  LinearAlgebraStrategy — portfolio-level factor exposure (PCA/eigenvector)
+  statistics     — mean-reversion / z-score (requires ≥5 prices)
+  calculus       — momentum and acceleration, first/second derivative (requires ≥10)
+  indicators     — RSI, MACD, Bollinger Bands consensus (requires ≥26)
+  linear_algebra — portfolio factor exposure via PCA (requires ≥3 tickers, ≥20 prices each)
 
-Each returns a StrategyVerdict dataclass. The Watchlist agent uses an
-agreement threshold (how many strategies agree) for add/remove decisions.
-The Monitor agent uses the highest-conviction strategy to determine action
-type and size, giving different entry triggers on different market regimes.
+Each strategy accepts an optional StrategyConfig so thresholds are independently tunable
+without touching logic.  Strategies run concurrently via ThreadPoolExecutor.
+
+Adding a new strategy:
+  1. Write a function with signature:
+       def _my_strategy(snapshots, cfg=DEFAULT_CONFIG) -> StrategyVerdict
+  2. Register it in _STRATEGY_SPECS below with its minimum price requirement.
+  3. Done — evaluate() picks it up automatically.
 """
 from __future__ import annotations
 
+import concurrent.futures
 from dataclasses import dataclass
-from typing import Literal
+from typing import Callable, Literal
 
 import numpy as np
 
-from .models import MarketSnapshot, SignalBundle
+from .config import StrategyConfig, DEFAULT_CONFIG
+from .models import MarketSnapshot
+from .utils import get_prices
 from .statistics import compute_statistics, compute_beta
 from .calculus import compute_calculus
 from .indicators import compute_indicators
@@ -36,11 +43,11 @@ Action = Literal["BUY", "SELL", "HOLD"]
 @dataclass
 class StrategyVerdict:
     """Output of a single strategy module."""
-    strategy: str       # name of the strategy
+    strategy: str       # module name
     action: Action      # BUY | SELL | HOLD
-    conviction: float   # 0.0 (weak) to 1.0 (strong)
-    rationale: str      # one-line explanation
-    signals: dict       # raw module outputs for diagnostics
+    conviction: float   # 0.0 (weak) → 1.0 (strong)
+    rationale: str      # one-line human-readable explanation
+    signals: dict       # raw module outputs for diagnostics / dashboard
 
 
 @dataclass
@@ -48,15 +55,14 @@ class MultiStrategyBundle:
     """Aggregated output across all active strategies for one ticker."""
     ticker: str
     verdicts: list[StrategyVerdict]
-    # Derived summary
     buy_count: int
     sell_count: int
     hold_count: int
-    avg_buy_conviction: float   # mean conviction of BUY votes
-    avg_sell_conviction: float  # mean conviction of SELL votes
-    dominant_action: Action     # action with highest total conviction
-    dominant_strategy: str      # which strategy drives the dominant action
-    watchlist_score: float      # 0–1 score for add/keep on watchlist
+    avg_buy_conviction: float    # mean conviction of BUY votes
+    avg_sell_conviction: float   # mean conviction of SELL votes
+    dominant_action: Action      # action with highest total conviction weight
+    dominant_strategy: str       # strategy driving the dominant action
+    watchlist_score: float       # 0–1 (buy_conviction / total_conviction)
 
 
 # ------------------------------------------------------------------ #
@@ -68,45 +74,75 @@ def evaluate(
     snapshots: list[MarketSnapshot],
     all_snapshots: dict[str, list[MarketSnapshot]] | None = None,
     market_snapshots: list[MarketSnapshot] | None = None,
+    config: StrategyConfig = DEFAULT_CONFIG,
 ) -> MultiStrategyBundle:
     """
-    Run all applicable strategy modules and return a MultiStrategyBundle.
-    Gracefully skips modules that lack sufficient data.
+    Run all applicable strategy modules concurrently and return a MultiStrategyBundle.
+    Strategies that lack sufficient data are skipped gracefully.
+
+    Args:
+        ticker:          Target ticker symbol.
+        snapshots:       Price snapshots for the target ticker.
+        all_snapshots:   All ticker snapshots (enables linear_algebra strategy).
+        market_snapshots: SPY snapshots for beta computation (optional).
+        config:          Per-strategy threshold overrides (defaults to DEFAULT_CONFIG).
     """
-    prices = _get_prices(snapshots)
+    prices = get_prices(snapshots)
     n = len(prices)
-    verdicts: list[StrategyVerdict] = []
+
+    # Collect which strategies are eligible based on data availability
+    tasks: list[tuple[str, Callable]] = []
 
     if n >= 5:
-        verdicts.append(_statistics_strategy(snapshots, market_snapshots))
-
+        tasks.append(("statistics", lambda: _statistics_strategy(snapshots, market_snapshots, config)))
     if n >= 10:
-        verdicts.append(_calculus_strategy(snapshots))
-
+        tasks.append(("calculus", lambda: _calculus_strategy(snapshots, config)))
     if n >= 26:
-        verdicts.append(_indicator_strategy(snapshots))
-
+        tasks.append(("indicators", lambda: _indicator_strategy(snapshots, config)))
     if all_snapshots and len(all_snapshots) >= MINIMUM_TICKERS and n >= 20:
-        verdicts.append(_linear_algebra_strategy(ticker, all_snapshots))
+        tasks.append(("linear_algebra", lambda: _linear_algebra_strategy(ticker, all_snapshots, config)))
+
+    if not tasks:
+        return _empty_bundle(ticker)
+
+    # Run strategies concurrently — they are CPU-bound numpy ops with no shared state
+    verdicts: list[StrategyVerdict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futures = {pool.submit(fn): name for name, fn in tasks}
+        for future in concurrent.futures.as_completed(futures):
+            name = futures[future]
+            try:
+                verdicts.append(future.result())
+            except Exception as exc:
+                # Individual strategy failure must not crash the whole evaluation
+                verdicts.append(StrategyVerdict(
+                    strategy=name,
+                    action="HOLD",
+                    conviction=0.1,
+                    rationale=f"Strategy error: {exc}",
+                    signals={"error": str(exc)},
+                ))
 
     return _aggregate(ticker, verdicts)
 
 
 # ------------------------------------------------------------------ #
-# Individual strategies
+# Individual strategy modules
 # ------------------------------------------------------------------ #
 
 def _statistics_strategy(
     snapshots: list[MarketSnapshot],
     market_snapshots: list[MarketSnapshot] | None,
+    config: StrategyConfig = DEFAULT_CONFIG,
 ) -> StrategyVerdict:
     """
-    Mean-reversion strategy using z-score.
-    - Oversold (z < -1.5): BUY — price likely to revert toward mean
-    - Overbought (z > +2.0): SELL — price extended above mean
-    - Positive Sharpe + mild z: mild BUY bias
-    Conviction scales with |z_score| distance from threshold.
+    Mean-reversion via z-score and Sharpe.
+    Oversold (z < oversold_z): BUY.  Overbought (z > overbought_z): SELL.
+    Positive Sharpe with mild z: mild BUY bias.
+    Conviction scales with distance from threshold.
+    Negative beta (inverse correlation with market) dampens conviction.
     """
+    cfg = config.statistics
     stats = compute_statistics(snapshots)
     z = stats["z_score"]
     sharpe = stats["sharpe"]
@@ -115,23 +151,29 @@ def _statistics_strategy(
         beta_data = compute_beta(snapshots, market_snapshots)
         beta = beta_data["beta"]
     else:
-        beta = stats["beta"]
+        # No market data — assume market-neutral (beta=1) rather than using variance proxy
+        beta = 1.0
 
-    if z < -1.5:
+    # Negative beta means inverse correlation — dampen conviction
+    beta_factor = max(0.3, min(1.5, abs(beta))) if beta >= 0 else 0.5
+
+    if z < cfg.oversold_z:
         action: Action = "BUY"
-        conviction = float(np.clip(abs(z + 1.5) / 2.0, 0.1, 1.0))
-        rationale = f"Oversold: z={z:.2f}, price {abs(z):.1f}σ below mean. Sharpe={sharpe:.2f}."
-    elif z > 2.0:
+        raw = (abs(z) - abs(cfg.oversold_z)) / 2.5
+        conviction = float(np.clip(raw * beta_factor, 0.1, 1.0))
+        rationale = f"Oversold: z={z:.2f} ({abs(z):.1f}σ below mean). Sharpe={sharpe:.2f}, beta={beta:.2f}."
+    elif z > cfg.overbought_z:
         action = "SELL"
-        conviction = float(np.clip((z - 2.0) / 2.0, 0.1, 1.0))
-        rationale = f"Overbought: z={z:.2f}, price {z:.1f}σ above mean."
-    elif sharpe > 0.5 and z > -0.5:
+        raw = (z - cfg.overbought_z) / 2.5
+        conviction = float(np.clip(raw, 0.1, 1.0))
+        rationale = f"Overbought: z={z:.2f} ({z:.1f}σ above mean). Beta={beta:.2f}."
+    elif sharpe > cfg.sharpe_buy_threshold and z > -0.5:
         action = "BUY"
-        conviction = float(np.clip(sharpe / 3.0, 0.1, 0.5))
+        conviction = float(np.clip(sharpe / cfg.sharpe_conviction_scale, 0.1, 0.5))
         rationale = f"Positive risk-adjusted return: Sharpe={sharpe:.2f}, z={z:.2f}."
     else:
         action = "HOLD"
-        conviction = 0.2
+        conviction = 0.15
         rationale = f"No mean-reversion signal. z={z:.2f}, Sharpe={sharpe:.2f}."
 
     return StrategyVerdict(
@@ -143,43 +185,52 @@ def _statistics_strategy(
     )
 
 
-def _calculus_strategy(snapshots: list[MarketSnapshot]) -> StrategyVerdict:
+def _calculus_strategy(
+    snapshots: list[MarketSnapshot],
+    config: StrategyConfig = DEFAULT_CONFIG,
+) -> StrategyVerdict:
     """
-    Momentum and acceleration strategy using first/second derivatives.
-    - Strong positive momentum + positive acceleration: BUY
-    - Strong negative momentum + negative acceleration: SELL
-    - Inflection detected: HOLD (regime change — wait for confirmation)
-    - Positive momentum alone: mild BUY
-    Conviction scales with momentum magnitude relative to price.
+    Momentum/acceleration via first and second derivatives.
+    Inflection detected: HOLD (direction change — wait for confirmation).
+    Both momentum and acceleration positive: BUY; both negative: SELL.
+    Only momentum (no acceleration confirmation): mild BUY/SELL.
     """
+    cfg = config.calculus
     calc = compute_calculus(snapshots)
     mom = calc["momentum"]
     acc = calc["acceleration"]
     inflect = calc["inflection_detected"]
 
-    prices = _get_prices(snapshots)
-    price_scale = abs(np.mean(prices[-5:])) if prices else 1.0
+    prices = get_prices(snapshots)
+    price_scale = abs(float(np.mean(prices[-5:]))) if len(prices) >= 5 else 1.0
+    if price_scale == 0:
+        price_scale = 1.0
 
     if inflect:
-        action: Action = "HOLD"
-        conviction = 0.3
-        rationale = f"Inflection detected — momentum changing direction. Waiting for confirmation."
-    elif mom > 0 and acc > 0:
-        action = "BUY"
-        conviction = float(np.clip(mom / price_scale * 10, 0.2, 1.0))
-        rationale = f"Positive momentum (mom={mom:+.3f}) accelerating (acc={acc:+.3f})."
+        return StrategyVerdict(
+            strategy="calculus",
+            action="HOLD",
+            conviction=0.3,
+            rationale="Inflection detected — momentum reversing direction. Waiting for confirmation.",
+            signals={"momentum": mom, "acceleration": acc, "inflection_detected": True},
+        )
+
+    if mom > 0 and acc > 0:
+        action: Action = "BUY"
+        conviction = float(np.clip(mom / price_scale * cfg.momentum_conviction_scale, 0.2, 1.0))
+        rationale = f"Positive momentum ({mom:+.3f}) accelerating ({acc:+.3f})."
     elif mom < 0 and acc < 0:
         action = "SELL"
-        conviction = float(np.clip(abs(mom) / price_scale * 10, 0.2, 1.0))
-        rationale = f"Negative momentum (mom={mom:+.3f}) accelerating downward (acc={acc:+.3f})."
+        conviction = float(np.clip(abs(mom) / price_scale * cfg.momentum_conviction_scale, 0.2, 1.0))
+        rationale = f"Negative momentum ({mom:+.3f}) accelerating downward ({acc:+.3f})."
     elif mom > 0:
         action = "BUY"
-        conviction = float(np.clip(mom / price_scale * 5, 0.1, 0.5))
-        rationale = f"Positive momentum (mom={mom:+.3f}), acceleration neutral."
+        conviction = float(np.clip(mom / price_scale * cfg.momentum_mild_scale, 0.1, 0.5))
+        rationale = f"Positive momentum ({mom:+.3f}), acceleration neutral."
     elif mom < 0:
         action = "SELL"
-        conviction = float(np.clip(abs(mom) / price_scale * 5, 0.1, 0.5))
-        rationale = f"Negative momentum (mom={mom:+.3f}), acceleration neutral."
+        conviction = float(np.clip(abs(mom) / price_scale * cfg.momentum_mild_scale, 0.1, 0.5))
+        rationale = f"Negative momentum ({mom:+.3f}), acceleration neutral."
     else:
         action = "HOLD"
         conviction = 0.1
@@ -190,21 +241,21 @@ def _calculus_strategy(snapshots: list[MarketSnapshot]) -> StrategyVerdict:
         action=action,
         conviction=conviction,
         rationale=rationale,
-        signals={"momentum": mom, "acceleration": acc, "inflection_detected": inflect},
+        signals={"momentum": mom, "acceleration": acc, "inflection_detected": False},
     )
 
 
-def _indicator_strategy(snapshots: list[MarketSnapshot]) -> StrategyVerdict:
+def _indicator_strategy(
+    snapshots: list[MarketSnapshot],
+    config: StrategyConfig = DEFAULT_CONFIG,
+) -> StrategyVerdict:
     """
-    Technical indicator strategy using RSI, MACD, and Bollinger Bands.
-    - RSI < 30 (oversold) + MACD positive crossover: strong BUY
-    - RSI > 70 (overbought) + MACD negative: strong SELL
-    - MACD histogram positive + price near lower BB: BUY
-    - MACD histogram negative + price near upper BB: SELL
-    Uses the 3-indicator vote from compute_indicators as primary signal,
-    with RSI extremes boosting conviction.
+    RSI, MACD, and Bollinger Band consensus.
+    Composite bullish/bearish vote from compute_indicators.
+    RSI extremes boost conviction; MACD histogram magnitude scales it.
     """
-    prices = _get_prices(snapshots)
+    cfg = config.indicators
+    prices = get_prices(snapshots)
     ind = compute_indicators(prices)
 
     rsi = ind["rsi"]
@@ -214,18 +265,18 @@ def _indicator_strategy(snapshots: list[MarketSnapshot]) -> StrategyVerdict:
 
     if ind_signal == "bullish":
         action: Action = "BUY"
-        rsi_boost = max(0, (30 - rsi) / 30) if rsi < 30 else 0
-        conviction = float(np.clip(0.5 + rsi_boost + abs(hist) / 5, 0.3, 1.0))
-        rationale = f"Indicators bullish: RSI={rsi:.0f}, MACD hist={hist:+.3f}, BB%={pct_b:.2f}."
+        rsi_boost = max(0.0, (cfg.rsi_oversold - rsi) / cfg.rsi_oversold) if rsi < cfg.rsi_oversold else 0.0
+        conviction = float(np.clip(cfg.base_conviction + rsi_boost + abs(hist) / 5, 0.3, 1.0))
+        rationale = f"Bullish: RSI={rsi:.0f}, MACD hist={hist:+.3f}, BB%={pct_b:.2f}."
     elif ind_signal == "bearish":
         action = "SELL"
-        rsi_boost = max(0, (rsi - 70) / 30) if rsi > 70 else 0
-        conviction = float(np.clip(0.5 + rsi_boost + abs(hist) / 5, 0.3, 1.0))
-        rationale = f"Indicators bearish: RSI={rsi:.0f}, MACD hist={hist:+.3f}, BB%={pct_b:.2f}."
+        rsi_boost = max(0.0, (rsi - cfg.rsi_overbought) / (100 - cfg.rsi_overbought)) if rsi > cfg.rsi_overbought else 0.0
+        conviction = float(np.clip(cfg.base_conviction + rsi_boost + abs(hist) / 5, 0.3, 1.0))
+        rationale = f"Bearish: RSI={rsi:.0f}, MACD hist={hist:+.3f}, BB%={pct_b:.2f}."
     else:
         action = "HOLD"
         conviction = 0.2
-        rationale = f"Indicators mixed/neutral: RSI={rsi:.0f}, MACD hist={hist:+.3f}."
+        rationale = f"Mixed/neutral: RSI={rsi:.0f}, MACD hist={hist:+.3f}."
 
     return StrategyVerdict(
         strategy="indicators",
@@ -239,25 +290,23 @@ def _indicator_strategy(snapshots: list[MarketSnapshot]) -> StrategyVerdict:
 def _linear_algebra_strategy(
     ticker: str,
     all_snapshots: dict[str, list[MarketSnapshot]],
+    config: StrategyConfig = DEFAULT_CONFIG,
 ) -> StrategyVerdict:
     """
-    Portfolio-factor strategy using PCA eigenvector decomposition.
-    - High eigenvector_score (>0.7) + low concentration: BUY — ticker is
-      well-aligned with dominant market factor, diversification benefit low.
-    - High concentration_score (>0.8): SELL — too correlated with portfolio,
-      adds risk without return differentiation.
-    - Low eigenvector_score (<0.3): HOLD — ticker moves independently; need
-      more evidence before committing.
-    Conviction scales with distance from the thresholds.
+    PCA eigenvector factor exposure across the watchlist.
+    High concentration (>conc_sell_threshold): SELL — too correlated, adds systemic risk.
+    High eigenvector score + low concentration: BUY — well-aligned with market factor.
+    Low eigenvector score: HOLD — ticker moves independently; need more evidence.
     """
+    cfg = config.linear_algebra
     try:
         la = compute_linear_algebra(ticker, all_snapshots)
-    except ValueError:
+    except (ValueError, Exception) as exc:
         return StrategyVerdict(
             strategy="linear_algebra",
             action="HOLD",
             conviction=0.1,
-            rationale="Insufficient tickers for portfolio analysis.",
+            rationale=f"Portfolio analysis unavailable: {exc}",
             signals={},
         )
 
@@ -265,15 +314,15 @@ def _linear_algebra_strategy(
     conc = la["concentration_score"]
     var_pct = la["dominant_factor_variance_pct"]
 
-    if conc > 0.8:
+    if conc > cfg.conc_sell_threshold:
         action: Action = "SELL"
-        conviction = float(np.clip((conc - 0.8) / 0.2, 0.3, 1.0))
+        conviction = float(np.clip((conc - cfg.conc_sell_threshold) / (1 - cfg.conc_sell_threshold), 0.3, 1.0))
         rationale = f"High portfolio concentration ({conc:.2f}) — correlated risk, reduce exposure."
-    elif eig > 0.7 and conc < 0.6:
+    elif eig > cfg.eig_buy_threshold and conc < cfg.conc_sell_threshold - 0.2:
         action = "BUY"
-        conviction = float(np.clip((eig - 0.7) / 0.3, 0.2, 0.8))
-        rationale = f"Strong factor alignment (eigenvector={eig:.2f}) with low concentration ({conc:.2f})."
-    elif eig < 0.3:
+        conviction = float(np.clip((eig - cfg.eig_buy_threshold) / (1 - cfg.eig_buy_threshold), 0.2, 0.8))
+        rationale = f"Strong factor alignment (eig={eig:.2f}) with manageable concentration ({conc:.2f})."
+    elif eig < cfg.eig_hold_threshold:
         action = "HOLD"
         conviction = 0.2
         rationale = f"Low factor exposure ({eig:.2f}) — ticker moves independently of market."
@@ -297,14 +346,7 @@ def _linear_algebra_strategy(
 
 def _aggregate(ticker: str, verdicts: list[StrategyVerdict]) -> MultiStrategyBundle:
     if not verdicts:
-        return MultiStrategyBundle(
-            ticker=ticker,
-            verdicts=[],
-            buy_count=0, sell_count=0, hold_count=0,
-            avg_buy_conviction=0.0, avg_sell_conviction=0.0,
-            dominant_action="HOLD", dominant_strategy="none",
-            watchlist_score=0.5,
-        )
+        return _empty_bundle(ticker)
 
     buy_conv = [v.conviction for v in verdicts if v.action == "BUY"]
     sell_conv = [v.conviction for v in verdicts if v.action == "SELL"]
@@ -315,7 +357,8 @@ def _aggregate(ticker: str, verdicts: list[StrategyVerdict]) -> MultiStrategyBun
 
     if total_buy >= total_sell:
         dominant_action: Action = "BUY" if total_buy > 0 else "HOLD"
-        dominant = max((v for v in verdicts if v.action == dominant_action), key=lambda v: v.conviction, default=verdicts[0])
+        candidates = [v for v in verdicts if v.action == dominant_action]
+        dominant = max(candidates, key=lambda v: v.conviction) if candidates else verdicts[0]
     else:
         dominant_action = "SELL"
         dominant = max((v for v in verdicts if v.action == "SELL"), key=lambda v: v.conviction)
@@ -323,7 +366,6 @@ def _aggregate(ticker: str, verdicts: list[StrategyVerdict]) -> MultiStrategyBun
     avg_buy = float(np.mean(buy_conv)) if buy_conv else 0.0
     avg_sell = float(np.mean(sell_conv)) if sell_conv else 0.0
 
-    # Watchlist score: fraction of strategies that are BUY, weighted by conviction
     total_conviction = sum(v.conviction for v in verdicts) or 1.0
     watchlist_score = float(np.clip(total_buy / total_conviction, 0.0, 1.0))
 
@@ -341,14 +383,12 @@ def _aggregate(ticker: str, verdicts: list[StrategyVerdict]) -> MultiStrategyBun
     )
 
 
-# ------------------------------------------------------------------ #
-# Helpers
-# ------------------------------------------------------------------ #
-
-def _get_prices(snapshots: list[MarketSnapshot]) -> list[float]:
-    if not snapshots:
-        return []
-    latest = max(snapshots, key=lambda s: s.ts)
-    if latest.price_history:
-        return [e["price"] for e in latest.price_history]
-    return [s.price for s in sorted(snapshots, key=lambda s: s.ts)]
+def _empty_bundle(ticker: str) -> MultiStrategyBundle:
+    return MultiStrategyBundle(
+        ticker=ticker,
+        verdicts=[],
+        buy_count=0, sell_count=0, hold_count=0,
+        avg_buy_conviction=0.0, avg_sell_conviction=0.0,
+        dominant_action="HOLD", dominant_strategy="none",
+        watchlist_score=0.5,
+    )

@@ -2,22 +2,19 @@
 Backtesting engine: replays historical data through the signal pipeline day-by-day.
 Each trading day it:
   1. Loads OHLCV history up to that date
-  2. Computes signals (statistics + calculus + LA + indicators)
-  3. Generates mock trades according to the strategy config
-  4. Applies risk gate (arbitrator logic)
-  5. Simulates P&L based on next-day open price
+  2. Runs all applicable strategies via evaluate() (same path as live Monitor)
+  3. Applies risk gate (arbitrator logic) including Sharpe check
+  4. Simulates P&L: positions close at next-day open price
 Stores all trades and final stats into rht_backtest_runs + rht_backtest_trades.
 """
 import os
 import json
 from datetime import date, timedelta
-from typing import Any
 from dotenv import load_dotenv
 from supabase import create_client
 
 from rh_math.models import MarketSnapshot
-from rh_math.signals import compute as compute_signals
-from rh_math.indicators import compute_indicators, MINIMUM_DAYS as IND_MIN
+from rh_math.strategies import evaluate, MultiStrategyBundle
 from agents.arbitrator import _compute_risk_label, _should_approve
 
 
@@ -28,8 +25,9 @@ DEFAULT_STRATEGY = {
     "risk_vol_ceiling": 0.85,
     "risk_min_sharpe": 0.5,
     "risk_min_label": "HIGH",
-    "buy_momentum_threshold": 0.55,
-    "sell_momentum_threshold": 0.35,
+    # Minimum conviction required from the dominant strategy to act
+    "min_buy_conviction": 0.3,
+    "min_sell_strategies": 1,
 }
 
 
@@ -121,30 +119,27 @@ class BacktestEngine:
                 if not snaps:
                     continue
 
-                bundle = compute_signals(ticker, snaps, all_snaps)
-                if bundle.data_quality == "insufficient":
+                bundle = evaluate(ticker, snaps, all_snaps)
+                if not bundle.verdicts:
                     continue
-
-                # Compute indicator scores if enough data
-                prices = [e["price"] for e in (snaps[-1].price_history or [])]
-                indicators = {}
-                if len(prices) >= IND_MIN:
-                    try:
-                        indicators = compute_indicators(prices)
-                    except Exception:
-                        pass
 
                 action = self._decide_action(bundle, config)
                 if action is None:
                     continue
 
+                # Extract Sharpe from the statistics verdict — None means block
+                sharpe = self._extract_sharpe(bundle)
+                if sharpe is None:
+                    continue
+                beta = self._extract_beta(bundle)
+
                 position_size_pct = config["risk_max_per_trade_pct"] / 100
                 label = _compute_risk_label(
-                    beta=max(bundle.beta, 0.5),  # treat unknown beta as market-neutral
+                    beta=max(beta, 0.5),
                     position_size_pct=position_size_pct,
                     vol_ceiling=config["risk_vol_ceiling"],
-                    sharpe=bundle.momentum_score,  # use momentum as sharpe proxy in backtest
-                    min_sharpe=config["risk_min_sharpe"] / 10,  # rescale for [0,1] momentum
+                    sharpe=sharpe,
+                    min_sharpe=config["risk_min_sharpe"],
                 )
                 approved_trade = _should_approve(label, config["risk_min_label"]) and label != "BLOCKED"
 
@@ -161,7 +156,12 @@ class BacktestEngine:
                 total_trades += 1
                 trade_status = "approved" if approved_trade else "blocked"
 
-                self.client.table("rht_backtest_trades").insert({
+                dominant = next(
+                    (v for v in bundle.verdicts if v.strategy == bundle.dominant_strategy),
+                    bundle.verdicts[0],
+                )
+
+                insert_result = self.client.table("rht_backtest_trades").insert({
                     "run_id": run_id,
                     "ticker": ticker,
                     "date": today.isoformat(),
@@ -169,15 +169,17 @@ class BacktestEngine:
                     "shares": shares,
                     "price": price,
                     "signal_scores": {
-                        "momentum_score": bundle.momentum_score,
-                        "z_score": bundle.z_score,
-                        "dominant_signal": bundle.dominant_signal,
-                        "sentiment_score": bundle.sentiment_score,
+                        "dominant_action": bundle.dominant_action,
+                        "dominant_strategy": bundle.dominant_strategy,
+                        "watchlist_score": bundle.watchlist_score,
+                        "buy_count": bundle.buy_count,
+                        "sell_count": bundle.sell_count,
+                        "sharpe": sharpe,
+                        "beta": beta,
                     },
-                    "indicator_scores": indicators if indicators else None,
                     "risk_label": label,
                     "status": trade_status,
-                    "rationale": bundle.explanation,
+                    "rationale": dominant.rationale,
                 }).execute()
 
                 if approved_trade:
@@ -186,10 +188,11 @@ class BacktestEngine:
                         cost = shares * price
                         if cost <= balance:
                             balance -= cost
+                            trade_id = insert_result.data[0]["id"] if insert_result.data else None
                             positions[ticker] = {
                                 "shares": shares,
                                 "cost_basis": price,
-                                "trade_id": None,
+                                "trade_id": trade_id,
                                 "open_date": today,
                             }
                 else:
@@ -240,21 +243,40 @@ class BacktestEngine:
             balance += sell_price * pos["shares"]
             pnl_list.append(pnl)
 
-            # Update the original trade record with P&L
-            self.client.table("rht_backtest_trades").update({"pnl": round(pnl, 2)}).eq(
-                "run_id", run_id
-            ).eq("ticker", ticker).eq("date", pos["open_date"].isoformat()).eq("action", "BUY").execute()
+            # Update the specific trade record by its insert-time ID to avoid
+            # clobbering multiple BUY rows for the same ticker on the same date.
+            if pos.get("trade_id"):
+                self.client.table("rht_backtest_trades").update(
+                    {"pnl": round(pnl, 2)}
+                ).eq("id", pos["trade_id"]).execute()
 
             del positions[ticker]
 
         return balance, pnl_list
 
-    def _decide_action(self, bundle, config: dict) -> str | None:
-        if bundle.momentum_score >= config["buy_momentum_threshold"] and bundle.sentiment_score >= 0.5:
+    def _decide_action(self, bundle: MultiStrategyBundle, config: dict) -> str | None:
+        if (
+            bundle.dominant_action == "BUY"
+            and bundle.buy_count >= 1
+            and bundle.avg_buy_conviction >= config["min_buy_conviction"]
+        ):
             return "BUY"
-        if bundle.momentum_score <= config["sell_momentum_threshold"]:
+        if bundle.dominant_action == "SELL" and bundle.sell_count >= config["min_sell_strategies"]:
             return "SELL"
         return None
+
+    def _extract_sharpe(self, bundle: MultiStrategyBundle) -> float | None:
+        """Return Sharpe from the statistics verdict. None means statistics didn't run → skip."""
+        for v in bundle.verdicts:
+            if v.strategy == "statistics" and "sharpe" in v.signals:
+                return float(v.signals["sharpe"])
+        return None
+
+    def _extract_beta(self, bundle: MultiStrategyBundle) -> float:
+        for v in bundle.verdicts:
+            if v.strategy == "statistics" and "beta" in v.signals:
+                return float(v.signals["beta"])
+        return 1.0
 
     def _get_trading_days(self, tickers: list[str], start: date, end: date) -> list[date]:
         """Return sorted list of dates with data for at least one ticker."""

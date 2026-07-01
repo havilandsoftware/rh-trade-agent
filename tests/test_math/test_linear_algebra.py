@@ -49,11 +49,11 @@ def test_insufficient_tickers_raises():
         "AAPL": _ticker_snapshots("AAPL", [150.0 + i for i in range(20)]),
         "NVDA": _ticker_snapshots("NVDA", [500.0 + i for i in range(20)]),
     }
-    with pytest.raises(ValueError, match="minimum 3 tickers"):
+    with pytest.raises(ValueError, match="≥3 tickers"):
         compute_linear_algebra("AAPL", portfolio)
 
 
 def test_insufficient_days_raises():
     portfolio = _make_portfolio(n_days=19)
-    with pytest.raises(ValueError, match="minimum 20 days"):
+    with pytest.raises(ValueError, match="≥20 days"):
         compute_linear_algebra("AAPL", portfolio)

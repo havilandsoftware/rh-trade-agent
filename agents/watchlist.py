@@ -1,7 +1,6 @@
 from datetime import datetime, timezone
 from .base import AgentBase
 from rh_math.strategies import evaluate
-from rh_math.models import MarketSnapshot
 
 
 class Watchlist(AgentBase):
@@ -13,7 +12,7 @@ class Watchlist(AgentBase):
 
     def run(self, session_id: str) -> dict:
         active = self._get_active(session_id)
-        all_snapshots = {entry["ticker"]: self._get_snapshots(entry["ticker"]) for entry in active}
+        all_snapshots = {entry["ticker"]: self.get_snapshots(entry["ticker"]) for entry in active}
         added = 0
         removed = 0
 
@@ -92,28 +91,6 @@ class Watchlist(AgentBase):
             .execute()
         )
         return result.data or []
-
-    def _get_snapshots(self, ticker: str) -> list[MarketSnapshot]:
-        result = (
-            self.client.table("rht_market_snapshots")
-            .select("*")
-            .eq("ticker", ticker)
-            .order("ts", desc=True)
-            .limit(1)
-            .execute()
-        )
-        if not result.data:
-            return []
-        row = result.data[0]
-        return [MarketSnapshot(
-            ticker=row["ticker"],
-            ts=datetime.fromisoformat(row["ts"]),
-            price=float(row["price"] or 0),
-            volume=int(row["volume"] or 0),
-            price_history=row.get("price_history") or [],
-            sentiment=row.get("sentiment"),
-            macro=row.get("macro"),
-        )]
 
     def _count_recent_blocks(self, session_id: str, ticker: str) -> int:
         result = (

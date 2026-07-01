@@ -118,10 +118,6 @@ class Arbitrator(AgentBase):
 
         return {"approved": approved_count, "blocked": blocked_count}
 
-    def _get_session(self, session_id: str) -> dict:
-        result = self.client.table("rht_sessions").select("*").eq("id", session_id).limit(1).execute()
-        return result.data[0]
-
     def _get_pending_trades(self, session_id: str) -> list[dict]:
         result = (
             self.client.table("rht_mock_trades")
