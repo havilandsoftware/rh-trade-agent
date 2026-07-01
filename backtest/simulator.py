@@ -41,6 +41,7 @@ PARAM_BOUNDS = {
     "risk_max_per_trade_pct": (3.0, 10.0),
     "risk_max_drawdown_pct": (10.0, 35.0),
     "min_sell_strategies":   (1, 3),
+    "min_hold_days":         (0, 400),   # 0 = no gate, 365 = force LT tax rate
 }
 
 BASE_STRATEGY = {
@@ -51,6 +52,7 @@ BASE_STRATEGY = {
     "risk_min_label": "HIGH",
     "risk_max_per_trade_pct": 5.0,
     "risk_max_drawdown_pct": 20.0,
+    "min_hold_days": 0,
 }
 
 
@@ -162,35 +164,45 @@ def adapt_strategy(current: dict, learnings: list[str], run_history: list[dict])
     """
     next_config = dict(current)
 
+    def _apply_learning_nudges(cfg: dict, learnings: list[str]) -> dict:
+        """Apply learning signals to config. Mutates and returns cfg."""
+        for learning in learnings:
+            if "win rate" in learning and "below 45%" in learning:
+                cfg["min_buy_conviction"] = min(
+                    PARAM_BOUNDS["min_buy_conviction"][1],
+                    cfg.get("min_buy_conviction", 0.3) + 0.04,
+                )
+            if "High drawdown" in learning:
+                cfg["risk_min_sharpe"] = min(
+                    PARAM_BOUNDS["risk_min_sharpe"][1],
+                    cfg.get("risk_min_sharpe", 0.5) + 0.08,
+                )
+            if "room to increase position size" in learning:
+                cfg["risk_max_per_trade_pct"] = min(
+                    PARAM_BOUNDS["risk_max_per_trade_pct"][1],
+                    cfg.get("risk_max_per_trade_pct", 5.0) + 0.5,
+                )
+            if "too conservative" in learning:
+                cfg["risk_min_sharpe"] = max(
+                    PARAM_BOUNDS["risk_min_sharpe"][0],
+                    cfg.get("risk_min_sharpe", 0.5) - 0.05,
+                )
+            if "holding positions longer" in learning:
+                # Gradually increase minimum hold gate toward LT threshold (365 days)
+                current_hold = cfg.get("min_hold_days", 0)
+                if current_hold < 365:
+                    # Step: 0→30→90→180→270→365
+                    steps = [0, 30, 90, 180, 270, 365]
+                    next_step = next((s for s in steps if s > current_hold), 365)
+                    cfg["min_hold_days"] = next_step
+            if "Good tax efficiency" in learning:
+                # LT gains are working — keep hold gate where it is
+                pass
+        return cfg
+
     if len(run_history) < 2:
-        # First adaptation — make modest improvements
-        if any("win rate" in l and "below 45%" in l for l in learnings):
-            next_config["min_buy_conviction"] = min(
-                PARAM_BOUNDS["min_buy_conviction"][1],
-                current.get("min_buy_conviction", 0.3) + 0.05,
-            )
-        if any("High drawdown" in l for l in learnings):
-            next_config["risk_min_sharpe"] = min(
-                PARAM_BOUNDS["risk_min_sharpe"][1],
-                current.get("risk_min_sharpe", 0.5) + 0.1,
-            )
-        if any("room to increase position size" in l for l in learnings):
-            next_config["risk_max_per_trade_pct"] = min(
-                PARAM_BOUNDS["risk_max_per_trade_pct"][1],
-                current.get("risk_max_per_trade_pct", 5.0) + 0.5,
-            )
-        if any("holding positions longer" in l for l in learnings):
-            # Raise conviction threshold to take fewer, better trades (held longer)
-            next_config["min_buy_conviction"] = min(
-                PARAM_BOUNDS["min_buy_conviction"][1],
-                current.get("min_buy_conviction", 0.3) + 0.03,
-            )
-        if any("too conservative" in l for l in learnings):
-            next_config["risk_min_sharpe"] = max(
-                PARAM_BOUNDS["risk_min_sharpe"][0],
-                current.get("risk_min_sharpe", 0.5) - 0.05,
-            )
-        return next_config
+        # First adaptation — apply learning nudges and return
+        return _apply_learning_nudges(next_config, learnings)
 
     # Compare last two runs
     last = run_history[-1]
@@ -211,28 +223,8 @@ def adapt_strategy(current: dict, learnings: list[str], run_history: list[dict])
             else:
                 next_config[key] = best_val
     else:
-        # Improving — keep direction, small nudge
-        for learning in learnings:
-            if "win rate" in learning and "below 45%" in learning:
-                next_config["min_buy_conviction"] = min(
-                    PARAM_BOUNDS["min_buy_conviction"][1],
-                    current.get("min_buy_conviction", 0.3) + 0.04,
-                )
-            if "High drawdown" in learning:
-                next_config["risk_min_sharpe"] = min(
-                    PARAM_BOUNDS["risk_min_sharpe"][1],
-                    current.get("risk_min_sharpe", 0.5) + 0.08,
-                )
-            if "room to increase position size" in learning:
-                next_config["risk_max_per_trade_pct"] = min(
-                    PARAM_BOUNDS["risk_max_per_trade_pct"][1],
-                    current.get("risk_max_per_trade_pct", 5.0) + 0.5,
-                )
-            if "holding positions longer" in learning:
-                next_config["min_buy_conviction"] = min(
-                    PARAM_BOUNDS["min_buy_conviction"][1],
-                    current.get("min_buy_conviction", 0.3) + 0.03,
-                )
+        # Improving — keep direction via learning nudges
+        _apply_learning_nudges(next_config, learnings)
 
     # Clamp all to bounds
     for key, (lo, hi) in PARAM_BOUNDS.items():
@@ -316,10 +308,13 @@ def _render_sim(sim_state: dict) -> Layout:
     cfg_table = Table.grid(padding=(0, 2))
     cfg_table.add_column(style="dim", justify="right")
     cfg_table.add_column(style="cyan")
+    hold = cfg.get("min_hold_days", 0)
+    hold_str = f"{hold}d" if hold < 365 else f"{hold}d (LT)"
     cfg_table.add_row("conviction", f"{cfg.get('min_buy_conviction', '?')}")
     cfg_table.add_row("sharpe gate", f"{cfg.get('risk_min_sharpe', '?')}")
     cfg_table.add_row("position%", f"{cfg.get('risk_max_per_trade_pct', '?')}%")
     cfg_table.add_row("max drawdown", f"{cfg.get('risk_max_drawdown_pct', '?')}%")
+    cfg_table.add_row("min hold", hold_str)
     layout["config"].update(Panel(cfg_table, title="[bold]Strategy Config[/bold]", border_style="dim"))
 
     # Run history table
@@ -456,33 +451,34 @@ def run_simulator(
             pnl_list: list[float] = []
 
             delay = 1.0 / speed if speed > 0 else 0.0
+            min_hold_days = int(current_config.get("min_hold_days", 0))
 
             for i, today in enumerate(trading_days):
+                # Mark-to-market balance for display (cash + unrealised value of positions)
+                mtm_balance = balance
+                for tk, pos in positions.items():
+                    row = engine._get_historical_row(tk, today)
+                    if row:
+                        mtm_balance += float(row["close"]) * pos["shares"]
+
                 sim_state["current_day"] = today.isoformat()
                 sim_state["status"] = (
                     f"Day {i+1}/{len(trading_days)}  "
-                    f"{'▶' if speed > 0 else '⚡'} {speed:.0f}d/s"
+                    f"{'▶' if speed > 0 else '⚡'} {speed:.0f}d/s  "
+                    f"positions: {len(positions)}"
                 )
-                sim_state["balance"] = balance
-                sim_state["balance_history"] = sim_state["balance_history"][-300:] + [balance]
+                sim_state["balance"] = mtm_balance
+                sim_state["balance_history"] = sim_state["balance_history"][-300:] + [mtm_balance]
                 live.update(_render_sim(sim_state))
 
-                # Close yesterday's positions
-                if i > 0:
-                    yesterday = trading_days[i - 1]
-                    balance, closed_pnl = engine._close_positions(
-                        run_id, positions, tickers, today, yesterday, balance, current_config
-                    )
-                    pnl_list.extend(closed_pnl)
-
-                # Drawdown check
-                if balance < peak_balance:
-                    dd = (peak_balance - balance) / peak_balance * 100
+                # Drawdown check on mark-to-market value
+                if mtm_balance < peak_balance:
+                    dd = (peak_balance - mtm_balance) / peak_balance * 100
                     if dd > current_config["risk_max_drawdown_pct"]:
                         sim_state["status"] = f"[red]Drawdown {dd:.1f}% — halting run[/red]"
                         live.update(_render_sim(sim_state))
                         break
-                peak_balance = max(peak_balance, balance)
+                peak_balance = max(peak_balance, mtm_balance)
 
                 all_snaps = {t: engine._build_snapshots(t, today) for t in tickers}
 
@@ -515,58 +511,87 @@ def run_simulator(
                     if not today_row:
                         continue
                     price = float(today_row["close"])
-                    shares = round(balance * position_pct / price, 4) if price > 0 else 0
-                    if shares <= 0:
-                        continue
-
-                    total_trades += 1
-                    trade_status = "approved" if approved_trade else "blocked"
-
-                    dominant = next(
-                        (v for v in bundle.verdicts if v.strategy == bundle.dominant_strategy),
-                        bundle.verdicts[0],
-                    )
-                    insert_result = client.table("rht_backtest_trades").insert({
-                        "run_id": run_id,
-                        "ticker": ticker,
-                        "date": today.isoformat(),
-                        "action": action,
-                        "shares": shares,
-                        "price": price,
-                        "signal_scores": {
-                            "dominant_action": bundle.dominant_action,
-                            "dominant_strategy": bundle.dominant_strategy,
-                            "watchlist_score": bundle.watchlist_score,
-                            "buy_count": bundle.buy_count,
-                            "sell_count": bundle.sell_count,
-                            "sharpe": sharpe,
-                            "beta": beta,
-                        },
-                        "risk_label": label,
-                        "status": trade_status,
-                        "rationale": dominant.rationale,
-                    }).execute()
 
                     if approved_trade:
                         approved += 1
-                        if action == "BUY":
+                        if action == "BUY" and ticker not in positions:
+                            shares = round(balance * position_pct / price, 4) if price > 0 else 0
                             cost = shares * price
-                            if cost <= balance:
-                                balance -= cost
-                                trade_id = insert_result.data[0]["id"] if insert_result.data else None
-                                positions[ticker] = {
-                                    "shares": shares,
-                                    "cost_basis": price,
-                                    "trade_id": trade_id,
-                                    "open_date": today,
-                                }
+                            if shares <= 0 or cost > balance:
+                                continue
+                            total_trades += 1
+                            dominant = next(
+                                (v for v in bundle.verdicts if v.strategy == bundle.dominant_strategy),
+                                bundle.verdicts[0],
+                            )
+                            insert_result = client.table("rht_backtest_trades").insert({
+                                "run_id": run_id,
+                                "ticker": ticker,
+                                "date": today.isoformat(),
+                                "action": "BUY",
+                                "shares": shares,
+                                "price": price,
+                                "signal_scores": {
+                                    "dominant_action": bundle.dominant_action,
+                                    "dominant_strategy": bundle.dominant_strategy,
+                                    "watchlist_score": bundle.watchlist_score,
+                                    "buy_count": bundle.buy_count,
+                                    "sell_count": bundle.sell_count,
+                                    "sharpe": sharpe,
+                                    "beta": beta,
+                                },
+                                "risk_label": label,
+                                "status": "approved",
+                                "rationale": dominant.rationale,
+                            }).execute()
+                            balance -= cost
+                            trade_id = insert_result.data[0]["id"] if insert_result.data else None
+                            positions[ticker] = {
+                                "shares": shares,
+                                "cost_basis": price,
+                                "trade_id": trade_id,
+                                "open_date": today,
+                            }
                         elif action == "SELL" and ticker in positions:
                             pos = positions[ticker]
                             hold_days = (today - pos["open_date"]).days
+                            # Enforce minimum hold gate
+                            if hold_days < min_hold_days:
+                                total_trades += 1
+                                blocked += 1
+                                continue
                             pnl = (price - pos["cost_basis"]) * pos["shares"]
                             balance += price * pos["shares"]
                             pnl_list.append(pnl)
                             tax_treatment = "long_term" if hold_days >= 365 else "short_term"
+                            total_trades += 1
+                            dominant = next(
+                                (v for v in bundle.verdicts if v.strategy == bundle.dominant_strategy),
+                                bundle.verdicts[0],
+                            )
+                            client.table("rht_backtest_trades").insert({
+                                "run_id": run_id,
+                                "ticker": ticker,
+                                "date": today.isoformat(),
+                                "action": "SELL",
+                                "shares": pos["shares"],
+                                "price": price,
+                                "pnl": round(pnl, 2),
+                                "hold_days": hold_days,
+                                "tax_treatment": tax_treatment,
+                                "signal_scores": {
+                                    "dominant_action": bundle.dominant_action,
+                                    "dominant_strategy": bundle.dominant_strategy,
+                                    "watchlist_score": bundle.watchlist_score,
+                                    "buy_count": bundle.buy_count,
+                                    "sell_count": bundle.sell_count,
+                                    "sharpe": sharpe,
+                                    "beta": beta,
+                                },
+                                "risk_label": label,
+                                "status": "approved",
+                                "rationale": dominant.rationale,
+                            }).execute()
                             if pos.get("trade_id"):
                                 client.table("rht_backtest_trades").update({
                                     "pnl": round(pnl, 2),
@@ -575,6 +600,7 @@ def run_simulator(
                                 }).eq("id", pos["trade_id"]).execute()
                             del positions[ticker]
                     else:
+                        total_trades += 1
                         blocked += 1
 
                 if delay > 0:
