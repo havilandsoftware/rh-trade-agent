@@ -442,18 +442,19 @@ def _render_sim(sim_state: dict) -> Layout:
 
     layout["right"].update(Panel(hist_table, title="[bold]Run History[/bold]", border_style="dim"))
 
-    # Learnings feed
+    # Learnings feed (entries are 4-tuples: session, run, text, db_id)
     all_learnings = sim_state.get("all_learnings", [])
     total_learnings = len(all_learnings)
     recent = all_learnings[-8:] if all_learnings else []
-    current_run_num = sim_state.get("run_number", 1)
+    current_session = sim_state.get("session_number", 1)
     learn_text = Text()
-    for run_n_l, learning in reversed(recent):
-        is_prior_session = run_n_l < current_run_num - sim_state.get("total_runs", 1) + 1
-        label_style = "dim cyan" if is_prior_session else "bold cyan"
-        prefix = f"[↑Prev Run {run_n_l}] " if is_prior_session else f"[Run {run_n_l}] "
+    for entry in reversed(recent):
+        s_num, r_num, learning_text, _db_id = entry[0], entry[1], entry[2], entry[3] if len(entry) > 3 else None
+        is_prior = s_num < current_session
+        label_style = "dim cyan" if is_prior else "bold cyan"
+        prefix = f"[S{s_num}·R{r_num}] " if is_prior else f"[Session {s_num} · Run {r_num}] "
         learn_text.append(prefix, style=label_style)
-        learn_text.append(learning + "\n", style="dim")
+        learn_text.append(learning_text + "\n", style="dim")
     if not recent:
         learn_text.append("Learnings will appear after the first run completes.", style="dim")
     feed_title = f"[bold]Learnings Feed[/bold] [dim]({total_learnings} total)[/dim]"
@@ -474,12 +475,12 @@ def _load_prior_state(client) -> dict:
         "last_config": dict | None                  strategy config of most recent run
       }
     """
-    # Learnings
-    learnings: list[tuple[int, str]] = []
+    # Learnings — stored as "[Session S · Run R] text"  (or legacy "[Sim Run N] text")
+    learnings: list[tuple[int, int, str]] = []  # (session, run, text)
     try:
         rows = (
             client.table("rht_agent_memory")
-            .select("content,created_at")
+            .select("id,content,created_at")
             .eq("agent_name", "simulator")
             .eq("memory_type", "learning")
             .order("created_at")
@@ -488,16 +489,28 @@ def _load_prior_state(client) -> dict:
         )
         for row in (rows.data or []):
             content = row.get("content", "")
-            # Format stored: "[Sim Run N] text"
-            if content.startswith("[Sim Run "):
+            row_id = row.get("id", "")
+            if content.startswith("[Session "):
+                try:
+                    # "[Session S · Run R] text"
+                    header = content.split("]")[0].replace("[Session ", "")
+                    parts = header.split(" · Run ")
+                    s_num = int(parts[0])
+                    r_num = int(parts[1]) if len(parts) > 1 else 0
+                    text = content.split("] ", 1)[1]
+                    learnings.append((s_num, r_num, text, row_id))
+                except (ValueError, IndexError):
+                    learnings.append((0, 0, content, row_id))
+            elif content.startswith("[Sim Run "):
+                # Legacy format
                 try:
                     run_num = int(content.split("]")[0].replace("[Sim Run ", ""))
                     text = content.split("] ", 1)[1]
-                    learnings.append((run_num, text))
+                    learnings.append((0, run_num, text, row_id))
                 except (ValueError, IndexError):
-                    learnings.append((0, content))
+                    learnings.append((0, 0, content, row_id))
             else:
-                learnings.append((0, content))
+                learnings.append((0, 0, content, row_id))
     except Exception:
         pass
 
@@ -520,7 +533,16 @@ def _load_prior_state(client) -> dict:
     except Exception:
         pass
 
-    return {"learnings": learnings, "run_history": run_history, "last_config": last_config}
+    # Current session number = max prior session + 1
+    prior_sessions = max((l[0] for l in learnings), default=0)
+    current_session = prior_sessions + 1
+
+    return {
+        "learnings": learnings,
+        "run_history": run_history,
+        "last_config": last_config,
+        "session_number": current_session,
+    }
 
 
 def clear_learnings(client):
@@ -565,9 +587,9 @@ def run_simulator(
     prior = _load_prior_state(client)
     current_config = {**DEFAULT_STRATEGY, **(prior["last_config"] or {}), **(strategy or {})}
     run_history: list[dict] = prior["run_history"]
-    # all_learnings carries (run_number, text) — prior runs use negative indices
-    # so they sort before the current session's runs in the learnings feed
-    all_learnings: list[tuple[int, str]] = prior["learnings"]
+    # all_learnings: list of (session, run, text, db_id) tuples
+    all_learnings: list[tuple] = prior["learnings"]
+    session_number: int = prior["session_number"]
     balance = starting_balance  # caller sets this; does not carry over automatically
 
     if prior["learnings"]:
@@ -579,7 +601,15 @@ def run_simulator(
     # ── Browser UI setup ────────────────────────────────────────────────────
     if browser:
         from backtest import ui as bui
+
+        def _do_delete_learning(db_id: str):
+            try:
+                client.table("rht_agent_memory").delete().eq("id", db_id).execute()
+            except Exception:
+                pass
+
         actual_port = bui.start(port)
+        bui.set_delete_callback(_do_delete_learning)
         console.print(f"\n[bold cyan]Browser UI:[/bold cyan] http://localhost:{actual_port}/")
         console.print("[dim]Opening browser… (keep this terminal running)[/dim]\n")
         time.sleep(0.4)
@@ -593,12 +623,14 @@ def run_simulator(
 
     # Replay prior learnings into browser UI so the feed is populated on load
     if browser and all_learnings:
-        for run_n, text in all_learnings:
-            push({"type": "learning", "text": text, "run_number": run_n})
+        for entry in all_learnings:
+            s, r, text, db_id = entry
+            push({"type": "learning", "text": text, "session_number": s, "run_number": r, "db_id": db_id})
 
     sim_state = {
         "run_number": 1,
         "total_runs": num_runs,
+        "session_number": session_number,
         "current_day": "—",
         "status": "Starting...",
         "balance": balance,
@@ -620,6 +652,12 @@ def run_simulator(
             live.update(_render_sim(sim_state))
 
             run_name = f"Sim Run {run_number} — {start_date} → {end_date}"
+
+            # Pre-load all OHLCV + sentiment into memory for this run (eliminates per-day DB queries)
+            sim_state["status"] = f"Run {run_number}: loading market data into memory…"
+            live.update(_render_sim(sim_state))
+            engine.warm_cache(tickers, start_date, end_date)
+
             run_id = engine._create_run(
                 run_name, "", tickers, start_date, end_date, balance, current_config
             )
@@ -866,20 +904,23 @@ def run_simulator(
 
             push({"type": "run_complete", "run": run_data})
 
-            # Persist learnings to DB + file
+            # Persist learnings to DB + feed
             for learning in learnings:
-                all_learnings.append((run_number, learning))
-                push({"type": "learning", "text": learning, "run_number": run_number})
+                db_id = None
                 try:
-                    client.table("rht_agent_memory").insert({
+                    res = client.table("rht_agent_memory").insert({
                         "agent_name": "simulator",
                         "memory_type": "learning",
-                        "content": f"[Sim Run {run_number}] {learning}",
+                        "content": f"[Session {session_number} · Run {run_number}] {learning}",
                         "session_id": None,
                         "tags": ["simulator", "strategy_learning"],
                     }).execute()
+                    db_id = res.data[0]["id"] if res.data else None
                 except Exception:
                     pass
+                all_learnings.append((session_number, run_number, learning, db_id))
+                push({"type": "learning", "text": learning,
+                      "session_number": session_number, "run_number": run_number, "db_id": db_id})
 
             sim_state["run_history"] = run_history
             sim_state["all_learnings"] = all_learnings
@@ -951,8 +992,8 @@ Speed guide:
         """,
     )
     parser.add_argument("--runs", type=int, default=3, help="Number of simulation runs (default 3)")
-    parser.add_argument("--speed", type=float, default=200.0,
-                        help="Days per second (default 200, 0=unlimited)")
+    parser.add_argument("--speed", type=float, default=0.0,
+                        help="Days per second (default 0=unlimited, use e.g. --speed 10 to slow down)")
     parser.add_argument("--balance", type=float, default=5000.0, help="Starting balance per run")
     parser.add_argument("--tickers", nargs="+", default=None,
                         help="Tickers to use (default: 20-stock universe)")
