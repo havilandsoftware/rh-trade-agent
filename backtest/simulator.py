@@ -1194,9 +1194,9 @@ Speed guide:
                         help="Days per second (default 0=unlimited, use e.g. --speed 10 to slow down)")
     parser.add_argument("--balance", type=float, default=5000.0, help="Starting balance per run")
     parser.add_argument("--tickers", nargs="+", default=None,
-                        help="Tickers to use (default: 20-stock universe)")
+                        help="Override ticker list (default: full Russell 1000 universe)")
     parser.add_argument("--sp500", action="store_true",
-                        help="Use full S&P 500 ticker list instead of default universe")
+                        help="(Deprecated — Russell 1000 is now the default)")
     parser.add_argument("--start", default="2021-01-01", help="Start date YYYY-MM-DD")
     parser.add_argument("--end", default="2023-12-31", help="End date YYYY-MM-DD")
     parser.add_argument("--seed", action="store_true", help="Seed historical data first")
@@ -1211,13 +1211,13 @@ Speed guide:
     start = date.fromisoformat(args.start)
     end = date.fromisoformat(args.end)
 
-    if args.sp500:
-        chosen_tickers = SP500_TICKERS
-        console.print(f"[bold cyan]Using S&P 500 universe:[/bold cyan] {len(SP500_TICKERS)} tickers")
-    elif args.tickers:
+    if args.tickers:
         chosen_tickers = args.tickers
+    elif args.sp500:
+        chosen_tickers = SP500_TICKERS
     else:
-        chosen_tickers = TICKERS
+        chosen_tickers = SP500_TICKERS  # Russell 1000 is the default universe
+    console.print(f"[bold cyan]Ticker universe:[/bold cyan] {len(chosen_tickers)} tickers")
 
     if args.clear_learnings:
         _client = create_client(
