@@ -35,9 +35,8 @@ class BacktestComparison:
         run_stats = []
 
         for i, variant in enumerate(strategy_variants):
-            label = variant.pop("_label", f"variant_{i+1}")
-            merged = {**DEFAULT_STRATEGY, **variant}
-            variant["_label"] = label  # restore
+            label = variant.get("_label", f"variant_{i+1}")
+            merged = {**DEFAULT_STRATEGY, **{k: v for k, v in variant.items() if k != "_label"}}
 
             print(f"\n[comparison] Running variant '{label}'...")
             run_id = self.engine.run(
@@ -157,7 +156,7 @@ class BacktestComparison:
         worst_config = worst.get("strategy_config") or {}
 
         param_keys = [
-            "buy_momentum_threshold", "sell_momentum_threshold",
+            "min_buy_conviction", "min_sell_strategies",
             "risk_min_sharpe", "risk_vol_ceiling", "risk_max_per_trade_pct",
         ]
 
@@ -197,9 +196,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     variants = [
-        {"_label": "conservative", "buy_momentum_threshold": 0.65, "risk_min_sharpe": 0.8},
-        {"_label": "moderate", "buy_momentum_threshold": 0.55, "risk_min_sharpe": 0.5},
-        {"_label": "aggressive", "buy_momentum_threshold": 0.52, "risk_min_sharpe": 0.3},
+        {"_label": "conservative", "min_buy_conviction": 0.65, "risk_min_sharpe": 0.8},
+        {"_label": "moderate", "min_buy_conviction": 0.55, "risk_min_sharpe": 0.5},
+        {"_label": "aggressive", "min_buy_conviction": 0.35, "risk_min_sharpe": 0.3},
     ]
 
     cmp = BacktestComparison()
