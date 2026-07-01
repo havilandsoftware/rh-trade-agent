@@ -195,6 +195,21 @@ class BacktestEngine:
                                 "trade_id": trade_id,
                                 "open_date": today,
                             }
+                    # SELL: close existing position if held, compute hold duration
+                    elif action == "SELL" and ticker in positions:
+                        pos = positions[ticker]
+                        hold_days = (today - pos["open_date"]).days
+                        pnl = (price - pos["cost_basis"]) * pos["shares"]
+                        balance += price * pos["shares"]
+                        pnl_list.append(pnl)
+                        tax_treatment = "long_term" if hold_days >= 365 else "short_term"
+                        if pos.get("trade_id"):
+                            self.client.table("rht_backtest_trades").update({
+                                "pnl": round(pnl, 2),
+                                "hold_days": hold_days,
+                                "tax_treatment": tax_treatment,
+                            }).eq("id", pos["trade_id"]).execute()
+                        del positions[ticker]
                 else:
                     blocked += 1
 
@@ -243,12 +258,17 @@ class BacktestEngine:
             balance += sell_price * pos["shares"]
             pnl_list.append(pnl)
 
+            hold_days = (sell_date - pos["open_date"]).days
+            tax_treatment = "long_term" if hold_days >= 365 else "short_term"
+
             # Update the specific trade record by its insert-time ID to avoid
             # clobbering multiple BUY rows for the same ticker on the same date.
             if pos.get("trade_id"):
-                self.client.table("rht_backtest_trades").update(
-                    {"pnl": round(pnl, 2)}
-                ).eq("id", pos["trade_id"]).execute()
+                self.client.table("rht_backtest_trades").update({
+                    "pnl": round(pnl, 2),
+                    "hold_days": hold_days,
+                    "tax_treatment": tax_treatment,
+                }).eq("id", pos["trade_id"]).execute()
 
             del positions[ticker]
 
@@ -358,7 +378,7 @@ class BacktestEngine:
         self.client.table("rht_backtest_runs").update({"status": status}).eq("id", run_id).execute()
 
     def _finalize_run(self, run_id: str, stats: dict):
-        self.client.table("rht_backtest_runs").update({
+        update = {
             "final_balance": stats["final_balance"],
             "total_return_pct": stats["total_return_pct"],
             "win_rate_pct": stats["win_rate_pct"],
@@ -366,7 +386,39 @@ class BacktestEngine:
             "total_trades": stats["total_trades"],
             "approved_trades": stats["approved_trades"],
             "blocked_trades": stats["blocked_trades"],
-        }).eq("id", run_id).execute()
+        }
+        # Compute tax breakdown from trade records
+        tax = self._compute_tax_breakdown(run_id)
+        update["description"] = (
+            f"ST gains: ${tax['short_term_gains']:.2f} (tax ~${tax['short_term_tax']:.2f}) | "
+            f"LT gains: ${tax['long_term_gains']:.2f} (tax ~${tax['long_term_tax']:.2f}) | "
+            f"Net after-tax: ${tax['after_tax_pnl']:.2f}"
+        )
+        self.client.table("rht_backtest_runs").update(update).eq("id", run_id).execute()
+
+    def _compute_tax_breakdown(self, run_id: str) -> dict:
+        """Compute short/long term realized gains and estimated taxes from closed trades."""
+        result = self.client.table("rht_backtest_trades").select(
+            "pnl,tax_treatment"
+        ).eq("run_id", run_id).eq("status", "approved").not_.is_("pnl", "null").execute()
+        st_gains = lt_gains = 0.0
+        for row in (result.data or []):
+            pnl = float(row.get("pnl") or 0)
+            if pnl <= 0:
+                continue  # losses offset but we don't model loss harvesting here
+            if row.get("tax_treatment") == "long_term":
+                lt_gains += pnl
+            else:
+                st_gains += pnl
+        st_tax = st_gains * 0.42   # 37% federal + 5% state
+        lt_tax = lt_gains * 0.25   # 20% federal + 5% state
+        return {
+            "short_term_gains": round(st_gains, 2),
+            "long_term_gains": round(lt_gains, 2),
+            "short_term_tax": round(st_tax, 2),
+            "long_term_tax": round(lt_tax, 2),
+            "after_tax_pnl": round(st_gains + lt_gains - st_tax - lt_tax, 2),
+        }
 
     def _compute_max_drawdown(self, run_id: str) -> float:
         """Compute max drawdown from approved BUY trades with P&L in the run."""
