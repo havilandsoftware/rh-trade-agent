@@ -444,14 +444,20 @@ def _render_sim(sim_state: dict) -> Layout:
 
     # Learnings feed
     all_learnings = sim_state.get("all_learnings", [])
-    recent = all_learnings[-6:] if all_learnings else []
+    total_learnings = len(all_learnings)
+    recent = all_learnings[-8:] if all_learnings else []
+    current_run_num = sim_state.get("run_number", 1)
     learn_text = Text()
-    for i, (run_n_l, learning) in enumerate(reversed(recent)):
-        learn_text.append(f"[Run {run_n_l}] ", style="bold cyan")
+    for run_n_l, learning in reversed(recent):
+        is_prior_session = run_n_l < current_run_num - sim_state.get("total_runs", 1) + 1
+        label_style = "dim cyan" if is_prior_session else "bold cyan"
+        prefix = f"[↑Prev Run {run_n_l}] " if is_prior_session else f"[Run {run_n_l}] "
+        learn_text.append(prefix, style=label_style)
         learn_text.append(learning + "\n", style="dim")
     if not recent:
         learn_text.append("Learnings will appear after the first run completes.", style="dim")
-    layout["learnings"].update(Panel(learn_text, title="[bold]Learnings Feed[/bold]", border_style="dim"))
+    feed_title = f"[bold]Learnings Feed[/bold] [dim]({total_learnings} total)[/dim]"
+    layout["learnings"].update(Panel(learn_text, title=feed_title, border_style="dim"))
 
     return layout
 
@@ -585,6 +591,11 @@ def run_simulator(
             from backtest import ui as bui
             bui.push_event(payload)
 
+    # Replay prior learnings into browser UI so the feed is populated on load
+    if browser and all_learnings:
+        for run_n, text in all_learnings:
+            push({"type": "learning", "text": text, "run_number": run_n})
+
     sim_state = {
         "run_number": 1,
         "total_runs": num_runs,
@@ -594,8 +605,8 @@ def run_simulator(
         "start_balance": starting_balance,
         "balance_history": [balance],
         "strategy_config": current_config,
-        "run_history": [],
-        "all_learnings": [],
+        "run_history": run_history,
+        "all_learnings": list(all_learnings),  # seed feed with prior learnings from DB
     }
 
     with Live(_render_sim(sim_state), refresh_per_second=10, screen=not browser) as live:
