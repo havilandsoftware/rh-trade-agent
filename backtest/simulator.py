@@ -32,7 +32,89 @@ load_dotenv()
 console = Console()
 
 TARGET_BALANCE = 1_000_000.0
-TICKERS = ["AAPL", "NVDA", "MSFT", "TSLA", "SPY"]
+TICKERS = [
+    "AAPL", "NVDA", "MSFT", "TSLA", "SPY",
+    "AMZN", "GOOGL", "META", "BRK-B", "JPM",
+    "V", "UNH", "XOM", "JNJ", "WMT",
+    "AMD", "NFLX", "PYPL", "DIS", "BA",
+]
+
+# Russell 1000 — top ~1000 US stocks by market cap (as of 2024) — used with --sp500 flag
+SP500_TICKERS = [
+    # Large-cap core (S&P 500)
+    "MMM","AOS","ABT","ABBV","ACN","ADBE","AMD","AES","AFL","A","APD","ABNB",
+    "AKAM","ALB","ARE","ALGN","ALLE","LNT","ALL","GOOGL","GOOG","MO","AMZN",
+    "AMCR","AEE","AAL","AEP","AXP","AIG","AMT","AWK","AMP","AME","AMGN","APH",
+    "ADI","ANSS","AON","APA","AAPL","AMAT","APTV","ACGL","ADM","ANET","AJG",
+    "AIZ","T","ATO","ADSK","ADP","AZO","AVB","AVY","AXON","BKR","BALL","BAC",
+    "BK","BBWI","BAX","BDX","WRB","BBY","BIO","TECH","BIIB","BLK","BX","BA",
+    "BSX","BMY","AVGO","BR","BRO","BF-B","BLDR","BG","CDNS","CZR","CPT",
+    "CPB","COF","CAH","KMX","CCL","CARR","CAT","CBOE","CBRE","CDW","CE","COR",
+    "CNC","CDAY","CF","CRL","SCHW","CHTR","CVX","CMG","CB","CHD","CI",
+    "CINF","CTAS","CSCO","C","CFG","CLX","CME","CMS","KO","CTSH","CL","CMCSA",
+    "CAG","COP","ED","STZ","CEG","COO","CPRT","GLW","CTVA","CSGP","COST","CTRA",
+    "CCI","CSX","CMI","CVS","DHI","DHR","DRI","DVA","DECK","DE","DELL",
+    "DAL","DVN","DXCM","FANG","DLR","DFS","DG","DLTR","D","DPZ","DOV","DOW",
+    "DTE","DUK","DD","EMN","ETN","EBAY","ECL","EIX","EW","EA","ELV","LLY","EMR",
+    "ENPH","ETR","EOG","EPAM","EQT","EFX","EQIX","EQR","ESS","EL","ETSY","EG",
+    "ES","EXC","EXPE","EXPD","EXR","XOM","FFIV","FDS","FICO","FAST",
+    "FRT","FDX","FIS","FITB","FSLR","FE","FI","FLT","FMC","F","FTNT","FTV",
+    "FOXA","FOX","BEN","FCX","GRMN","IT","GE","GEHC","GEN","GNRC","GD",
+    "GIS","GM","GPC","GILD","GS","HAL","HIG","HAS","HCA","DOC","HSIC","HSY",
+    "HES","HPE","HLT","HOLX","HD","HON","HRL","HST","HWM","HPQ","HUBB","HUM",
+    "HBAN","HII","IBM","IEX","IDXX","ITW","INCY","IR","PODD","INTC","ICE","IFF",
+    "IP","IPG","INTU","ISRG","IVZ","INVH","IQV","IRM","JKHY","J","JBL",
+    "JNPR","K","KVUE","KDP","KEY","KEYS","KMB","KIM","KMI","KLAC","KHC","KR",
+    "LHX","LH","LRCX","LW","LVS","LDOS","LEN","LIN","LYV","LKQ","LMT","L",
+    "LOW","LULU","LYB","MTB","MRO","MPC","MKTX","MAR","MMC","MLM","MAS","MA",
+    "MTCH","MKC","MCD","MCK","MDT","MRK","META","MET","MTD","MGM","MCHP","MU",
+    "MSFT","MAA","MRNA","MHK","MOH","TAP","MDLZ","MPWR","MNST","MCO","MS","MOS",
+    "MSI","MSCI","NDAQ","NTAP","NFLX","NEM","NWSA","NWS","NEE","NKE","NI","NDSN",
+    "NSC","NTRS","NOC","NCLH","NRG","NUE","NVDA","NVR","NXPI","ORLY","OXY","ODFL",
+    "OMC","ON","OKE","ORCL","OTIS","PCAR","PKG","PLTR","PH","PAYX","PAYC","PYPL",
+    "PNR","PEP","PFE","PCG","PM","PSX","PNW","PNC","POOL","PPG","PPL","PFG","PG",
+    "PGR","PLD","PRU","PEG","PTC","PSA","PHM","PWR","QCOM","DGX","RL",
+    "RJF","RTX","O","REG","REGN","RF","RSG","RMD","RVTY","ROK","ROL","ROP","ROST",
+    "RCL","SPGI","CRM","SBAC","SLB","STX","SRE","NOW","SHW","SPG","SWKS","SJM",
+    "SW","SNA","SO","LUV","SWK","SBUX","STT","STLD","STE","SYK",
+    "SYF","SNPS","SYY","TMUS","TROW","TTWO","TPR","TRGP","TGT","TEL","TDY","TFX",
+    "TER","TSLA","TXN","TXT","TMO","TJX","TSCO","TT","TDG","TRV","TRMB","TFC",
+    "TYL","TSN","USB","UBER","UDR","ULTA","UNP","UAL","UPS","URI","UNH","UHS",
+    "VLO","VTR","VRSN","VRSK","VZ","VRTX","VTRS","VICI","V","VST","VMC",
+    "WAB","WBA","WMT","DIS","WM","WAT","WEC","WFC","WELL","WST",
+    "WDC","WY","WHR","WMB","WTW","GWW","WYNN","XEL","XYL","YUM","ZBRA","ZBH","ZTS",
+    # Mid-cap extension to ~1000 (Russell 1000 additions)
+    "ACHC","ACM","ACIW","ACR","AEG","AEHR","AEI","AEIS","AER","AEX",
+    "AGCO","AGNC","AGO","AGYS","AHH","AHT","AI","AIRC","AIRT","AIT",
+    "AKA","AKBA","AKRO","AL","ALEC","ALEX","ALG","ALGT","ALIT","ALLO",
+    "ALNY","ALRM","ALSN","ALTA","ALTG","ALTR","ALUS","AM","AMAG","AMBC",
+    "AMCX","AMEH","AMG","AMKR","AMPH","AMR","AMRN","AMSF","AMT","AMTB",
+    "AMWD","AN","ANDE","ANGI","ANF","ANIP","ANIK","ANV","AOSL","AP",
+    "APAM","APEI","APLS","APOG","APPF","APPN","APPS","APT","APTV","AR",
+    "ARC","ARCH","ARCO","ARCT","ARDX","ARGO","ARIS","ARKR","AROC","ARQT",
+    "ARRY","ARTNA","ARTW","ARW","ARWR","ASAI","ASGN","ASH","ASIX","ASO",
+    "ASPS","ASR","ASTE","ATEN","ATEX","ATGE","ATI","ATNI","ATO","ATOS",
+    "ATRC","ATRI","ATR","ATTO","ATW","ATXS","AU","AVA","AVAV","AVDX","AVNS",
+    "AVNT","AVPT","AVT","AXNX","AX","AXTA","AY","AYI","AYX","AZZ",
+    "B","BANC","BANF","BANR","BBIO","BCAL","BCEI","BCO","BCRX","BCYC",
+    "BDN","BEAM","BECN","BEN","BEPC","BERW","BFH","BGC","BGFV","BGNE",
+    "BGSF","BHC","BHVN","BJ","BJRI","BKD","BKDT","BKNG","BKU","BLBD",
+    "BLCO","BLD","BLFS","BLFQ","BLKB","BLX","BMRN","BNED","BNST","BOH",
+    "BOOT","BORR","BOX","BPMC","BPRN","BRBR","BRC","BRFS","BRKL","BRP",
+    "BSIG","BSM","BSRR","BTU","BURL","BUSE","BWA","BWEN","BXP","BY",
+    "CABO","CACI","CAKE","CALX","CAMP","CAMT","CASH","CASS","CATO","CBAM",
+    "CBL","CBPO","CBRE","CBRL","CC","CCCS","CCEP","CCI","CCK","CDAY",
+    "CDK","CDMO","CDNA","CDNS","CDRE","CDS","CDW","CE","CECO","CEG",
+    "CENX","CEVA","CF","CFFI","CFFN","CFR","CGEM","CHCO","CHDN","CHGG",
+    "CHKP","CHX","CINF","CIR","CIVB","CIX","CKH","CKPT","CL","CLAR",
+    "CLBT","CLFD","CLH","CLNE","CLPT","CLVT","CLW","CMC","CMCO","CMGE",
+    "CMLS","CNH","CNK","CNO","CNS","CNXN","COHU","COLB","COLM","COMM",
+    "COOP","CORT","COWN","CPF","CPNG","CPRX","CPT","CR","CRGY","CRIS",
+    "CRK","CROX","CRSP","CRUS","CRWD","CSGS","CSGP","CSII","CSISX","CSL",
+    "CSTM","CSTR","CSV","CSWI","CTLT","CTLP","CTRI","CUBI","CUK","CULP",
+    "CURI","CURV","CUZ","CVI","CVLG","CVNA","CWH","CWT","CXM","CXSE",
+    "CXT","CYBR","CYCN","CYH","CYTK",
+]
 
 # Param search space — simulator nudges these between runs based on learnings
 PARAM_BOUNDS = {
@@ -384,10 +466,13 @@ def run_simulator(
     start_date: date | None = None,
     end_date: date | None = None,
     strategy: dict | None = None,
+    browser: bool = False,
+    port: int = 7723,
 ):
     """
     Run the simulator for num_runs iterations over the 3-year period.
     Each run learns from the last and adapts the strategy config.
+    Pass browser=True to launch a live browser UI instead of the Rich terminal UI.
     """
     from backtest.engine import BacktestEngine, DEFAULT_STRATEGY
     from rh_math.strategies import evaluate
@@ -395,7 +480,6 @@ def run_simulator(
     from rh_math.models import MarketSnapshot
 
     tickers = tickers or TICKERS
-    # Default: 3-year window ending at last seeded date
     if start_date is None:
         start_date = date(2021, 1, 1)
     if end_date is None:
@@ -406,8 +490,23 @@ def run_simulator(
 
     current_config = {**DEFAULT_STRATEGY, **(strategy or {})}
     run_history: list[dict] = []
-    all_learnings: list[tuple[int, str]] = []  # (run_number, learning_text)
+    all_learnings: list[tuple[int, str]] = []
     balance = starting_balance
+
+    # ── Browser UI setup ────────────────────────────────────────────────────
+    if browser:
+        from backtest import ui as bui
+        actual_port = bui.start(port)
+        console.print(f"\n[bold cyan]Browser UI:[/bold cyan] http://localhost:{actual_port}/")
+        console.print("[dim]Opening browser… (keep this terminal running)[/dim]\n")
+        time.sleep(0.4)
+        bui.open_browser(actual_port)
+        time.sleep(0.8)  # give browser time to connect before first events
+
+    def push(payload: dict):
+        if browser:
+            from backtest import ui as bui
+            bui.push_event(payload)
 
     sim_state = {
         "run_number": 1,
@@ -422,7 +521,7 @@ def run_simulator(
         "all_learnings": [],
     }
 
-    with Live(_render_sim(sim_state), refresh_per_second=10, screen=True) as live:
+    with Live(_render_sim(sim_state), refresh_per_second=10, screen=not browser) as live:
 
         for run_idx in range(num_runs):
             run_number = run_idx + 1
@@ -443,6 +542,15 @@ def run_simulator(
                 sim_state["status"] = f"[red]No data for {start_date}→{end_date}. Seed first.[/red]"
                 live.update(_render_sim(sim_state))
                 break
+
+            push({
+                "type": "run_start",
+                "run_number": run_number,
+                "total_runs": num_runs,
+                "total_days": len(trading_days),
+                "config": current_config,
+                "start_balance": balance,
+            })
 
             sim_state["balance_history"] = [balance]
             positions: dict[str, dict] = {}
@@ -470,6 +578,27 @@ def run_simulator(
                 sim_state["balance"] = mtm_balance
                 sim_state["balance_history"] = sim_state["balance_history"][-300:] + [mtm_balance]
                 live.update(_render_sim(sim_state))
+
+                # Build positions payload with today's close price for live P&L
+                positions_payload = {}
+                for tk, pos in positions.items():
+                    row = engine._get_historical_row(tk, today)
+                    cur_price = float(row["close"]) if row else pos["cost_basis"]
+                    positions_payload[tk] = {
+                        "hold_days": (today - pos["open_date"]).days,
+                        "entry_price": pos["cost_basis"],
+                        "current_price": cur_price,
+                        "shares": pos["shares"],
+                    }
+                push({
+                    "type": "day",
+                    "date": today.isoformat(),
+                    "balance": mtm_balance,
+                    "start_balance": starting_balance,
+                    "approved": approved,
+                    "blocked": blocked,
+                    "positions": positions_payload,
+                })
 
                 # Drawdown check on mark-to-market value
                 if mtm_balance < peak_balance:
@@ -552,6 +681,8 @@ def run_simulator(
                                 "trade_id": trade_id,
                                 "open_date": today,
                             }
+                            push({"type": "trade", "action": "BUY", "ticker": ticker,
+                                  "shares": shares, "price": price, "date": today.isoformat()})
                         elif action == "SELL" and ticker in positions:
                             pos = positions[ticker]
                             hold_days = (today - pos["open_date"]).days
@@ -598,6 +729,10 @@ def run_simulator(
                                     "hold_days": hold_days,
                                     "tax_treatment": tax_treatment,
                                 }).eq("id", pos["trade_id"]).execute()
+                            push({"type": "trade", "action": "SELL", "ticker": ticker,
+                                  "shares": pos["shares"], "price": price, "pnl": round(pnl, 2),
+                                  "hold_days": hold_days, "tax_treatment": tax_treatment,
+                                  "date": today.isoformat()})
                             del positions[ticker]
                     else:
                         total_trades += 1
@@ -640,9 +775,12 @@ def run_simulator(
             prev_stats = run_history[-2] if len(run_history) >= 2 else None
             learnings = extract_learnings(client, run_id, run_data, prev_stats)
 
+            push({"type": "run_complete", "run": run_data})
+
             # Persist learnings to DB + file
             for learning in learnings:
                 all_learnings.append((run_number, learning))
+                push({"type": "learning", "text": learning, "run_number": run_number})
                 try:
                     client.table("rht_agent_memory").insert({
                         "agent_name": "simulator",
@@ -676,11 +814,13 @@ def run_simulator(
                 sim_state["strategy_config"] = current_config
                 sim_state["status"] = f"Adapting strategy for run {run_number + 1}..."
                 live.update(_render_sim(sim_state))
-                time.sleep(1.5)  # Brief pause so user can read learnings
+                push({"type": "config_update", "config": current_config})
+                time.sleep(1.5)
 
         # Final summary
         sim_state["status"] = f"[bold green]Simulation complete — {num_runs} runs[/bold green]"
         live.update(_render_sim(sim_state))
+        push({"type": "done"})
         time.sleep(3)
 
     # Print summary outside Live context
@@ -725,15 +865,29 @@ Speed guide:
     parser.add_argument("--speed", type=float, default=20.0,
                         help="Days per second (default 20, 0=unlimited)")
     parser.add_argument("--balance", type=float, default=5000.0, help="Starting balance per run")
-    parser.add_argument("--tickers", nargs="+", default=TICKERS)
+    parser.add_argument("--tickers", nargs="+", default=None,
+                        help="Tickers to use (default: 20-stock universe)")
+    parser.add_argument("--sp500", action="store_true",
+                        help="Use full S&P 500 ticker list instead of default universe")
     parser.add_argument("--start", default="2021-01-01", help="Start date YYYY-MM-DD")
     parser.add_argument("--end", default="2023-12-31", help="End date YYYY-MM-DD")
     parser.add_argument("--seed", action="store_true", help="Seed historical data first")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing seed data")
+    parser.add_argument("--browser", action="store_true",
+                        help="Launch live browser UI instead of terminal Rich display")
+    parser.add_argument("--port", type=int, default=7723, help="Port for browser UI server (default 7723)")
     args = parser.parse_args()
 
     start = date.fromisoformat(args.start)
     end = date.fromisoformat(args.end)
+
+    if args.sp500:
+        chosen_tickers = SP500_TICKERS
+        console.print(f"[bold cyan]Using S&P 500 universe:[/bold cyan] {len(SP500_TICKERS)} tickers")
+    elif args.tickers:
+        chosen_tickers = args.tickers
+    else:
+        chosen_tickers = TICKERS
 
     if args.seed:
         console.print(f"\n[bold cyan]Seeding historical data[/bold cyan]  {args.start} → {args.end}")
@@ -752,7 +906,7 @@ Speed guide:
                 prog.update(task_map[ticker], completed=done, total=total)
 
             seed_historical(
-                tickers=args.tickers, start=start, end=end,
+                tickers=chosen_tickers, start=start, end=end,
                 overwrite=args.overwrite, progress_callback=seed_cb,
             )
         console.print("[green]Seeding complete.[/green]\n")
@@ -761,7 +915,9 @@ Speed guide:
         num_runs=args.runs,
         speed=args.speed,
         starting_balance=args.balance,
-        tickers=args.tickers,
+        tickers=chosen_tickers,
         start_date=start,
         end_date=end,
+        browser=args.browser,
+        port=args.port,
     )
