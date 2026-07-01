@@ -613,6 +613,7 @@ def run_simulator(
 
         for run_idx in range(num_runs):
             run_number = run_idx + 1
+            balance = starting_balance  # each run is independent — reset to starting balance
             sim_state["run_number"] = run_number
             sim_state["strategy_config"] = current_config
             sim_state["status"] = f"Creating run {run_number}..."
