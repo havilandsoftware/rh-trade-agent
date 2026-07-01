@@ -426,7 +426,7 @@ canvas.addEventListener('mouseleave', () => { hoverFrac=null; drawChart(null); }
 window.addEventListener('resize', () => drawChart(hoverFrac));
 
 // ── positions panel ──────────────────────────────────────────────────────────
-function renderPositions(currentPrice) {
+function renderPositions() {
   const body = document.getElementById('positions-body');
   const tickers = Object.keys(positions);
   document.getElementById('pos-count').textContent = tickers.length + ' held';
@@ -440,17 +440,19 @@ function renderPositions(currentPrice) {
   body.innerHTML = '';
   tickers.forEach(ticker => {
     const pos = positions[ticker];
-    const price = (currentPrice && currentPrice[ticker]) || pos.entry_price;
-    const pnl = (price - pos.entry_price) * pos.shares;
-    const pnlPct = ((price - pos.entry_price) / pos.entry_price * 100).toFixed(1);
+    const curPrice = pos.current_price || pos.entry_price;
+    const pnl = (curPrice - pos.entry_price) * pos.shares;
+    const pnlPct = pos.entry_price > 0
+      ? ((curPrice - pos.entry_price) / pos.entry_price * 100).toFixed(1)
+      : '0.0';
     const holdDays = pos.hold_days || 0;
     const chip = document.createElement('div');
     chip.className = 'pos-chip';
     chip.dataset.ticker = ticker;
     chip.innerHTML = `
       <span class="pos-ticker">${ticker}</span>
-      <span class="pos-hold">${holdDays}d${holdDays>=365?' 🟢 LT':''}</span>
-      <span class="pos-pnl ${pnl>=0?'up':'dn'}">${pnl>=0?'+':''}${fmt$(pnl)} (${pnlPct}%)</span>
+      <span class="pos-hold">${holdDays}d${holdDays >= 365 ? ' ★LT' : ''}</span>
+      <span class="pos-pnl ${pnl >= 0 ? 'up' : 'dn'}">${pnl >= 0 ? '+' : ''}${fmt$(pnl)} (${pnlPct}%)</span>
     `;
     body.appendChild(chip);
   });
@@ -563,10 +565,20 @@ function handleEvent(ev) {
       currentSeries.pts.push({ v: balance, date: data.date });
     }
 
-    // Update position hold days
+    // Sync live position data (hold_days + current_price from simulator)
     if (data.positions) {
-      Object.keys(data.positions).forEach(tk => {
-        if (positions[tk]) positions[tk].hold_days = data.positions[tk].hold_days || 0;
+      // Remove positions that were closed
+      Object.keys(positions).forEach(tk => {
+        if (!data.positions[tk]) delete positions[tk];
+      });
+      // Update existing + add new
+      Object.entries(data.positions).forEach(([tk, p]) => {
+        if (!positions[tk]) {
+          positions[tk] = { shares: p.shares, entry_price: p.entry_price, hold_days: p.hold_days };
+        } else {
+          positions[tk].hold_days = p.hold_days;
+        }
+        positions[tk].current_price = p.current_price;
       });
     }
 
@@ -579,7 +591,7 @@ function handleEvent(ev) {
     setText('s-day', `Day ${dayIndex} / ${totalDays}`);
     document.getElementById('day-label').textContent = `${data.date || ''}  ·  Day ${dayIndex}/${totalDays}`;
 
-    renderPositions(data.prices || {});
+    renderPositions();
     drawChart(hoverFrac);
 
     // Trades
@@ -596,7 +608,7 @@ function handleEvent(ev) {
       const chip = document.querySelector(`.pos-chip[data-ticker="${ticker}"]`);
       if (chip) {
         chip.classList.add('closing');
-        setTimeout(() => { delete positions[ticker]; renderPositions({}); }, 300);
+        setTimeout(() => { delete positions[ticker]; renderPositions(); }, 300);
       } else {
         delete positions[ticker];
       }
