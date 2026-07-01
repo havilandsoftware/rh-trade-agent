@@ -27,3 +27,6 @@ supabase/.temp/
 .vscode/
 *.swp
 *.swo
+
+models/*.joblib
+models/

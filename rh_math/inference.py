@@ -1,0 +1,394 @@
+"""
+Inference model: learns from historical strategy signals → next-day returns.
+
+Sits alongside the 4 math strategies as a 5th signal source. It does NOT replace
+them — it learns patterns in how their combined signals predict outcomes, providing
+faster and potentially more accurate signals after training on backtest data.
+
+Architecture: GradientBoostingClassifier (3-class: UP / DOWN / NEUTRAL)
+  - Features: all strategy signals (z_score, sharpe, momentum, RSI, eig, etc.)
+  - Label: next-day return direction (UP if >0.3%, DOWN if <-0.3%, else NEUTRAL)
+  - Train: from rht_backtest_trades + rht_historical_data in any completed run
+  - Inference: <1ms per ticker vs ~50ms for full strategy sweep
+
+The model adds a StrategyVerdict(strategy="ml_inference") to the MultiStrategyBundle
+if a trained model file is available at models/signal_model.joblib. When no model
+exists, evaluate() behaves exactly as before (graceful degradation).
+
+Training workflow:
+  uv run python -m rh_math.inference --train --run-id <backtest_run_id>
+  uv run python -m rh_math.inference --train  # uses most recent completed run
+
+Evaluation:
+  uv run python -m rh_math.inference --eval --run-id <run_id>
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+import numpy as np
+
+MODEL_PATH = Path("models/signal_model.joblib")
+META_PATH = Path("models/signal_model_meta.json")
+
+# Return direction thresholds (%) — below/above these = DOWN/UP, else NEUTRAL
+DOWN_THRESH = -0.003   # -0.3%
+UP_THRESH = 0.003      # +0.3%
+
+# Feature column names — must match what _extract_features produces
+FEATURE_NAMES = [
+    "z_score",
+    "sharpe",
+    "beta",
+    "momentum",
+    "acceleration",
+    "volume_roc",
+    "inflection",
+    "rsi",
+    "macd_histogram",
+    "bb_pct_b",
+    "eigenvector_score",
+    "concentration_score",
+    "buy_count",
+    "sell_count",
+    "avg_buy_conviction",
+    "avg_sell_conviction",
+    "watchlist_score",
+]
+
+LABEL_MAP = {0: "DOWN", 1: "NEUTRAL", 2: "UP"}
+LABEL_TO_ACTION = {"UP": "BUY", "DOWN": "SELL", "NEUTRAL": "HOLD"}
+
+
+# ------------------------------------------------------------------ #
+# Feature extraction
+# ------------------------------------------------------------------ #
+
+def extract_features_from_bundle(bundle) -> np.ndarray | None:
+    """
+    Extract a flat feature vector from a MultiStrategyBundle.
+    Returns None if essential signals are missing (insufficient data).
+    """
+    sigs: dict = {}
+    for v in bundle.verdicts:
+        sigs.update({f"{v.strategy}__{k}": val for k, val in v.signals.items()})
+
+    def _get(key: str, default: float = 0.0) -> float:
+        # Try direct key first, then strategy-prefixed
+        if key in sigs:
+            return float(sigs[key])
+        for k, v in sigs.items():
+            if k.endswith(f"__{key}"):
+                return float(v) if v is not None else default
+        return default
+
+    try:
+        features = [
+            _get("z_score"),
+            _get("sharpe"),
+            _get("beta", 1.0),
+            _get("momentum"),
+            _get("acceleration"),
+            _get("volume_roc"),
+            float(_get("inflection_detected")),
+            _get("rsi", 50.0),
+            _get("macd_histogram"),
+            _get("bb_pct_b", 0.5),
+            _get("eigenvector_score"),
+            _get("concentration_score"),
+            float(bundle.buy_count),
+            float(bundle.sell_count),
+            float(bundle.avg_buy_conviction),
+            float(bundle.avg_sell_conviction),
+            float(bundle.watchlist_score),
+        ]
+        arr = np.array(features, dtype=float)
+        if np.any(np.isnan(arr)):
+            arr = np.nan_to_num(arr, nan=0.0)
+        return arr.reshape(1, -1)
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------ #
+# Inference (used at runtime by strategies.evaluate)
+# ------------------------------------------------------------------ #
+
+_cached_model = None
+_cached_mtime: float | None = None
+
+
+def load_model():
+    """Load (and cache) the trained model. Returns None if not available."""
+    global _cached_model, _cached_mtime
+    if not MODEL_PATH.exists():
+        return None
+    mtime = MODEL_PATH.stat().st_mtime
+    if _cached_model is None or mtime != _cached_mtime:
+        import joblib
+        _cached_model = joblib.load(MODEL_PATH)
+        _cached_mtime = mtime
+    return _cached_model
+
+
+def predict(bundle) -> dict | None:
+    """
+    Run inference on a MultiStrategyBundle. Returns a signal dict or None.
+    Dict: {action, conviction, label, probabilities}
+    """
+    model = load_model()
+    if model is None:
+        return None
+
+    X = extract_features_from_bundle(bundle)
+    if X is None:
+        return None
+
+    try:
+        proba = model.predict_proba(X)[0]  # shape (3,) for DOWN/NEUTRAL/UP
+        label_idx = int(np.argmax(proba))
+        label = LABEL_MAP[label_idx]
+        action = LABEL_TO_ACTION[label]
+        conviction = float(np.max(proba))  # confidence = max class probability
+
+        return {
+            "action": action,
+            "conviction": round(conviction, 4),
+            "label": label,
+            "prob_down": round(float(proba[0]), 4),
+            "prob_neutral": round(float(proba[1]), 4),
+            "prob_up": round(float(proba[2]), 4),
+        }
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------ #
+# Training (offline, run after seeding backtest data)
+# ------------------------------------------------------------------ #
+
+def build_training_data(client, run_id: str) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Build (X, y) from a completed backtest run.
+    X: feature vectors from signal_scores stored in rht_backtest_trades
+    y: label (0=DOWN, 1=NEUTRAL, 2=UP) based on next-day return
+    """
+    # Fetch all approved trades with their signal_scores
+    trades_result = (
+        client.table("rht_backtest_trades")
+        .select("ticker,date,price,signal_scores")
+        .eq("run_id", run_id)
+        .eq("status", "approved")
+        .order("date")
+        .execute()
+    )
+    trades = trades_result.data or []
+    if not trades:
+        raise ValueError(f"No approved trades found for run_id={run_id}")
+
+    X_rows = []
+    y_rows = []
+
+    for trade in trades:
+        sigs = trade.get("signal_scores") or {}
+        if not sigs:
+            continue
+
+        try:
+            features = [
+                float(sigs.get("z_score", 0.0) or 0.0),
+                float(sigs.get("sharpe", 0.0) or 0.0),
+                float(sigs.get("beta", 1.0) or 1.0),
+                float(sigs.get("momentum", 0.0) or 0.0),
+                float(sigs.get("acceleration", 0.0) or 0.0),
+                float(sigs.get("volume_roc", 0.0) or 0.0),
+                float(bool(sigs.get("inflection_detected", False))),
+                float(sigs.get("rsi", 50.0) or 50.0),
+                float(sigs.get("macd_histogram", 0.0) or 0.0),
+                float(sigs.get("bb_pct_b", 0.5) or 0.5),
+                float(sigs.get("eigenvector_score", 0.0) or 0.0),
+                float(sigs.get("concentration_score", 0.0) or 0.0),
+                float(sigs.get("buy_count", 0) or 0),
+                float(sigs.get("sell_count", 0) or 0),
+                float(sigs.get("avg_buy_conviction", 0.0) or 0.0),
+                float(sigs.get("avg_sell_conviction", 0.0) or 0.0),
+                float(sigs.get("watchlist_score", 0.5) or 0.5),
+            ]
+        except (TypeError, ValueError):
+            continue
+
+        arr = np.array(features, dtype=float)
+        if np.any(np.isnan(arr)):
+            arr = np.nan_to_num(arr, nan=0.0)
+
+        # Fetch next-day price for labeling
+        ticker = trade["ticker"]
+        trade_date = trade["date"]
+        next_price_result = (
+            client.table("rht_historical_data")
+            .select("date,close")
+            .eq("ticker", ticker)
+            .gt("date", trade_date)
+            .order("date")
+            .limit(1)
+            .execute()
+        )
+        if not next_price_result.data:
+            continue
+
+        current_price = float(trade.get("price") or 0)
+        next_price = float(next_price_result.data[0]["close"] or 0)
+        if current_price <= 0 or next_price <= 0:
+            continue
+
+        ret = (next_price - current_price) / current_price
+        if ret < DOWN_THRESH:
+            label = 0  # DOWN
+        elif ret > UP_THRESH:
+            label = 2  # UP
+        else:
+            label = 1  # NEUTRAL
+
+        X_rows.append(arr)
+        y_rows.append(label)
+
+    if not X_rows:
+        raise ValueError("No valid training samples could be built from this run")
+
+    return np.array(X_rows), np.array(y_rows)
+
+
+def train(client, run_id: str | None = None) -> dict:
+    """
+    Train the inference model from a backtest run.
+    Returns training metrics: accuracy, n_samples, class_distribution.
+    """
+    from sklearn.ensemble import GradientBoostingClassifier
+    from sklearn.model_selection import cross_val_score
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.pipeline import Pipeline
+    import joblib
+
+    # Resolve run_id: use most recent completed run if not specified
+    if run_id is None:
+        result = (
+            client.table("rht_backtest_runs")
+            .select("id,name,completed_at")
+            .eq("status", "complete")
+            .order("completed_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if not result.data:
+            raise ValueError("No completed backtest runs found. Run a backtest first.")
+        run_id = result.data[0]["id"]
+        run_name = result.data[0]["name"]
+        print(f"Using most recent run: {run_name} ({run_id})")
+    else:
+        run_name = run_id
+
+    print(f"Building training data from run {run_id}...")
+    X, y = build_training_data(client, run_id)
+    n = len(X)
+    print(f"  {n} training samples")
+
+    if n < 30:
+        raise ValueError(f"Too few samples ({n}) for reliable training. Need 30+. Run a longer backtest.")
+
+    # Count class distribution
+    unique, counts = np.unique(y, return_counts=True)
+    class_dist = {LABEL_MAP[int(u)]: int(c) for u, c in zip(unique, counts)}
+    print(f"  Class distribution: {class_dist}")
+
+    # Pipeline: scale then gradient boost
+    model = Pipeline([
+        ("scaler", StandardScaler()),
+        ("clf", GradientBoostingClassifier(
+            n_estimators=100,
+            max_depth=3,
+            learning_rate=0.1,
+            subsample=0.8,
+            random_state=42,
+        )),
+    ])
+
+    # Cross-validation accuracy
+    cv_scores = cross_val_score(model, X, y, cv=min(5, n // 10), scoring="accuracy")
+    cv_accuracy = float(np.mean(cv_scores))
+    print(f"  CV accuracy: {cv_accuracy:.3f} (±{float(np.std(cv_scores)):.3f})")
+
+    # Train on full dataset
+    model.fit(X, y)
+
+    MODEL_PATH.parent.mkdir(exist_ok=True)
+    joblib.dump(model, MODEL_PATH)
+
+    # Save metadata
+    import json
+    meta = {
+        "trained_at": datetime.now(timezone.utc).isoformat(),
+        "run_id": run_id,
+        "run_name": run_name,
+        "n_samples": n,
+        "cv_accuracy": round(cv_accuracy, 4),
+        "class_distribution": class_dist,
+        "feature_names": FEATURE_NAMES,
+        "model": "GradientBoostingClassifier",
+        "thresholds": {"up": UP_THRESH, "down": DOWN_THRESH},
+    }
+    META_PATH.write_text(json.dumps(meta, indent=2))
+
+    print(f"  Model saved to {MODEL_PATH}")
+    return meta
+
+
+def get_model_meta() -> dict | None:
+    """Return metadata from the most recent training run, or None."""
+    if not META_PATH.exists():
+        return None
+    import json
+    return json.loads(META_PATH.read_text())
+
+
+# ------------------------------------------------------------------ #
+# CLI
+# ------------------------------------------------------------------ #
+
+if __name__ == "__main__":
+    import argparse
+    from dotenv import load_dotenv
+    from supabase import create_client
+
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="Train or evaluate the inference model")
+    parser.add_argument("--train", action="store_true", help="Train model from backtest data")
+    parser.add_argument("--eval", action="store_true", help="Show model metadata and class report")
+    parser.add_argument("--run-id", help="Specific backtest run_id to train from")
+    args = parser.parse_args()
+
+    client = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
+
+    if args.train:
+        meta = train(client, run_id=args.run_id)
+        print("\nTraining complete:")
+        for k, v in meta.items():
+            if k != "feature_names":
+                print(f"  {k}: {v}")
+
+    elif args.eval:
+        meta = get_model_meta()
+        if meta is None:
+            print("No trained model found. Run --train first.")
+        else:
+            print("Model metadata:")
+            for k, v in meta.items():
+                if k != "feature_names":
+                    print(f"  {k}: {v}")
+            model = load_model()
+            if model is not None:
+                print(f"\nModel loaded OK from {MODEL_PATH}")
+    else:
+        parser.print_help()

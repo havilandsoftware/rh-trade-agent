@@ -136,27 +136,30 @@ def _ema(arr: np.ndarray, period: int) -> np.ndarray:
 def _composite_signal(rsi: float, macd_histogram: float, pct_b: float) -> str:
     """
     Weighted vote across three indicators:
-      RSI: >70 bullish, <30 bearish
+      RSI: <30 oversold/bullish, >70 overbought/bearish
       MACD histogram: >0 bullish, <0 bearish
-      BB pct_b: >0.8 bullish, <0.2 bearish
+      BB pct_b: <0.2 near lower band/bullish, >0.8 near upper band/bearish
     2+ bullish votes → bullish; 2+ bearish → bearish; else neutral.
     """
     bullish_votes = 0
     bearish_votes = 0
 
-    if rsi > 70:
+    # RSI: <30 oversold → bullish bounce likely; >70 overbought → bearish reversal likely
+    if rsi < 30:
         bullish_votes += 1
-    elif rsi < 30:
+    elif rsi > 70:
         bearish_votes += 1
 
+    # MACD histogram: positive = bullish momentum; negative = bearish
     if macd_histogram > 0:
         bullish_votes += 1
     elif macd_histogram < 0:
         bearish_votes += 1
 
-    if pct_b > 0.8:
+    # Bollinger %B: <0.2 near lower band → oversold/bullish; >0.8 near upper band → overbought/bearish
+    if pct_b < 0.2:
         bullish_votes += 1
-    elif pct_b < 0.2:
+    elif pct_b > 0.8:
         bearish_votes += 1
 
     if bullish_votes >= 2:
