@@ -16,6 +16,7 @@ from supabase import create_client
 
 from rh_math.models import MarketSnapshot
 from rh_math.strategies import evaluate, MultiStrategyBundle
+from rh_math.config import config_from_dict
 from agents.arbitrator import _compute_risk_label, _should_approve
 
 
@@ -187,7 +188,8 @@ class BacktestEngine:
                 if not snaps:
                     continue
 
-                bundle = evaluate(ticker, snaps, all_snaps)
+                strategy_cfg = config_from_dict(config)
+                bundle = evaluate(ticker, snaps, all_snaps, config=strategy_cfg)
                 if not bundle.verdicts:
                     continue
 

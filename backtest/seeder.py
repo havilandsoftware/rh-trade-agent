@@ -47,6 +47,7 @@ def seed_historical(
 ) -> dict[str, int]:
     """
     Fetch and store daily OHLCV + real macro for each ticker.
+    Also seeds rht_market_signals with macro/commodity/sector/congress data.
     Returns {ticker: rows_written}.
     progress_callback(ticker, done, total) called each row if provided.
     """
@@ -60,6 +61,16 @@ def seed_historical(
     # Pre-seed sentiment cache for all tickers (one network fetch per ticker)
     from backtest.sentiment import seed_sentiment_for_range
     seed_sentiment_for_range(client, tickers, start, end, overwrite=overwrite)
+
+    # Seed consolidated market signals (macro, commodity, sector, congress)
+    try:
+        from backtest.signals import seed_all as _seed_signals
+        def sig_progress(msg: str):
+            if progress_callback:
+                progress_callback(f"[signals] {msg}", 0, 1)
+        _seed_signals(client, tickers, start, end, overwrite=overwrite, progress=sig_progress)
+    except Exception as e:
+        pass  # signals seeding is best-effort; don't break OHLCV seeding
 
     results = {}
     for ticker in tickers:

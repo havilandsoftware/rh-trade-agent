@@ -125,7 +125,7 @@ def evaluate(
 
     # Sentiment strategy uses snapshot.sentiment — runs without price-history minimum
     latest_snapshot = snapshots[-1] if snapshots else None
-    sentiment_verdict = _sentiment_strategy(latest_snapshot)
+    sentiment_verdict = _sentiment_strategy(latest_snapshot, config)
     if sentiment_verdict is not None:
         verdicts.append(sentiment_verdict)
 
@@ -228,13 +228,27 @@ def _calculus_strategy(
             signals={"momentum": mom, "acceleration": acc, "inflection_detected": True},
         )
 
+    # Gate on minimum momentum magnitude — ignore noise below threshold
+    if abs(mom) < cfg.momentum_min:
+        return StrategyVerdict(
+            strategy="calculus",
+            action="HOLD",
+            conviction=0.1,
+            rationale=f"Momentum below minimum threshold ({abs(mom):.4f} < {cfg.momentum_min:.4f}).",
+            signals={"momentum": mom, "acceleration": acc, "inflection_detected": False},
+        )
+
     if mom > 0 and acc > 0:
         action: Action = "BUY"
-        conviction = float(np.clip(mom / price_scale * cfg.momentum_conviction_scale, 0.2, 1.0))
+        base_conv = mom / price_scale * cfg.momentum_conviction_scale
+        acc_boost = abs(acc) / price_scale * cfg.acceleration_weight
+        conviction = float(np.clip(base_conv + acc_boost, 0.2, 1.0))
         rationale = f"Positive momentum ({mom:+.3f}) accelerating ({acc:+.3f})."
     elif mom < 0 and acc < 0:
         action = "SELL"
-        conviction = float(np.clip(abs(mom) / price_scale * cfg.momentum_conviction_scale, 0.2, 1.0))
+        base_conv = abs(mom) / price_scale * cfg.momentum_conviction_scale
+        acc_boost = abs(acc) / price_scale * cfg.acceleration_weight
+        conviction = float(np.clip(base_conv + acc_boost, 0.2, 1.0))
         rationale = f"Negative momentum ({mom:+.3f}) accelerating downward ({acc:+.3f})."
     elif mom > 0:
         action = "BUY"
@@ -353,14 +367,12 @@ def _linear_algebra_strategy(
     )
 
 
-def _sentiment_strategy(snapshot: "MarketSnapshot | None") -> "StrategyVerdict | None":
+def _sentiment_strategy(snapshot: "MarketSnapshot | None",
+                         config: StrategyConfig = DEFAULT_CONFIG) -> "StrategyVerdict | None":
     """
     News sentiment signal via VADER scores stored in MarketSnapshot.sentiment.
     Score is 0.0–1.0 (0.5 = neutral).  Only fires if score deviates meaningfully.
-
-    Bullish  (score > 0.62): BUY  — positive news flow
-    Bearish  (score < 0.38): SELL — negative news flow
-    Neutral: returns None (no vote, doesn't dilute math strategies)
+    Thresholds are configurable via config.sentiment.
     """
     if snapshot is None:
         return None
@@ -369,29 +381,31 @@ def _sentiment_strategy(snapshot: "MarketSnapshot | None") -> "StrategyVerdict |
     if not sent:
         return None
 
-    # Average reddit_score and x_score (both store same VADER value in backtest)
     scores = [v for v in [sent.get("reddit_score"), sent.get("x_score")] if v is not None]
     if not scores:
         return None
 
     score = sum(scores) / len(scores)
+    cfg = config.sentiment
+    buy_floor = cfg.buy_floor
+    sell_ceil = cfg.sell_ceiling
 
-    if score > 0.62:
-        conviction = float(np.clip((score - 0.62) / 0.38, 0.1, 0.6))
+    if score > buy_floor:
+        conviction = float(np.clip((score - buy_floor) / (1.0 - buy_floor), 0.1, 0.6))
         return StrategyVerdict(
             strategy="sentiment",
             action="BUY",
             conviction=conviction,
-            rationale=f"Positive news sentiment: score={score:.3f} (VADER).",
+            rationale=f"Positive news sentiment: score={score:.3f} (floor={buy_floor:.2f}).",
             signals={"sentiment_score": score},
         )
-    elif score < 0.38:
-        conviction = float(np.clip((0.38 - score) / 0.38, 0.1, 0.6))
+    elif score < sell_ceil:
+        conviction = float(np.clip((sell_ceil - score) / sell_ceil, 0.1, 0.6))
         return StrategyVerdict(
             strategy="sentiment",
             action="SELL",
             conviction=conviction,
-            rationale=f"Negative news sentiment: score={score:.3f} (VADER).",
+            rationale=f"Negative news sentiment: score={score:.3f} (ceiling={sell_ceil:.2f}).",
             signals={"sentiment_score": score},
         )
     return None

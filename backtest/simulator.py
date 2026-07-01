@@ -129,13 +129,40 @@ SP500_TICKERS = [
 ]
 
 # Param search space — simulator nudges these between runs based on learnings
+# Extended to cover more mathematical dimensions:
+#   z_score_*    — statistics strategy mean-reversion thresholds
+#   momentum_*   — calculus strategy trend sensitivity
+#   rsi_*        — indicator RSI overbought/oversold bounds
+#   bb_*         — Bollinger Band width and mean-reversion trigger
+#   sentiment_*  — VADER sentiment gating thresholds
+#   sector_*     — sector rotation strength weighting
+#   position_*   — portfolio construction rules
 PARAM_BOUNDS = {
-    "min_buy_conviction":    (0.2, 0.7),
-    "risk_min_sharpe":       (0.3, 1.2),
-    "risk_max_per_trade_pct": (3.0, 10.0),
-    "risk_max_drawdown_pct": (10.0, 35.0),
-    "min_sell_strategies":   (1, 3),
-    "min_hold_days":         (0, 400),   # 0 = no gate, 365 = force LT tax rate
+    # Risk / conviction gates
+    "min_buy_conviction":       (0.15, 0.75),
+    "risk_min_sharpe":          (0.2, 1.5),
+    "risk_max_per_trade_pct":   (2.0, 12.0),
+    "risk_max_drawdown_pct":    (8.0, 40.0),
+    "min_sell_strategies":      (1, 4),
+    "min_hold_days":            (0, 400),
+    # Mean-reversion (statistics strategy)
+    "z_score_buy_threshold":    (-3.0, -0.8),   # how oversold to trigger BUY
+    "z_score_sell_threshold":   (0.8, 3.0),     # how overbought to trigger SELL
+    # Momentum (calculus strategy)
+    "momentum_min":             (0.001, 0.02),   # minimum momentum magnitude to act
+    "acceleration_weight":      (0.5, 2.0),      # weight of 2nd derivative signal
+    # RSI bounds (indicators strategy)
+    "rsi_oversold":             (20.0, 40.0),    # default 30
+    "rsi_overbought":           (60.0, 80.0),    # default 70
+    # Bollinger Bands (indicators strategy)
+    "bb_entry_pct_b":           (0.05, 0.30),    # entry when %B < this (oversold)
+    "bb_exit_pct_b":            (0.70, 0.95),    # exit when %B > this (overbought)
+    # Sentiment gating
+    "sentiment_buy_floor":      (0.40, 0.65),    # min sentiment score to allow BUY
+    "sentiment_sell_ceiling":   (0.35, 0.60),    # max sentiment score to allow SELL
+    # Portfolio construction
+    "max_positions":            (5, 30),         # max concurrent holdings
+    "position_size_mode":       (0, 2),          # 0=fixed%, 1=Kelly, 2=vol-parity (int)
 }
 
 BASE_STRATEGY = {
@@ -147,6 +174,19 @@ BASE_STRATEGY = {
     "risk_max_per_trade_pct": 5.0,
     "risk_max_drawdown_pct": 20.0,
     "min_hold_days": 0,
+    # Extended defaults
+    "z_score_buy_threshold": -1.5,
+    "z_score_sell_threshold": 2.0,
+    "momentum_min": 0.005,
+    "acceleration_weight": 1.0,
+    "rsi_oversold": 30.0,
+    "rsi_overbought": 70.0,
+    "bb_entry_pct_b": 0.2,
+    "bb_exit_pct_b": 0.8,
+    "sentiment_buy_floor": 0.52,
+    "sentiment_sell_ceiling": 0.48,
+    "max_positions": 15,
+    "position_size_mode": 0,
 }
 
 
