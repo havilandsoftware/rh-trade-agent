@@ -37,7 +37,11 @@ class TestSeedHistorical:
                 client=client,
             )
 
-        mock_dl.assert_called_once()
+        # yfinance.download called for macro series + AAPL
+        assert mock_dl.called
+        # Verify AAPL was one of the downloaded tickers
+        call_tickers = [c.args[0] if c.args else c.kwargs.get("tickers") for c in mock_dl.call_args_list]
+        assert "AAPL" in call_tickers
         assert "AAPL" in result
 
     def test_skips_existing_rows(self):
