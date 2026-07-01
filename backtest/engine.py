@@ -4,7 +4,8 @@ Each trading day it:
   1. Loads OHLCV history up to that date
   2. Runs all applicable strategies via evaluate() (same path as live Monitor)
   3. Applies risk gate (arbitrator logic) including Sharpe check
-  4. Simulates P&L: positions close at next-day open price
+  4. Manages positions across multiple days — only closes on explicit SELL signal
+     or end-of-run forced close (not automatically every night)
 Stores all trades and final stats into rht_backtest_runs + rht_backtest_trades.
 """
 import os
@@ -28,6 +29,9 @@ DEFAULT_STRATEGY = {
     # Minimum conviction required from the dominant strategy to act
     "min_buy_conviction": 0.3,
     "min_sell_strategies": 1,
+    # Minimum days to hold before a SELL signal is acted on.
+    # 0 = sell any day; 365 = only close positions after 1 year (LT tax rate).
+    "min_hold_days": 0,
 }
 
 
@@ -90,23 +94,22 @@ class BacktestEngine:
         pnl_list: list[float] = []
 
         trading_days = self._get_trading_days(tickers, start, end)
+        min_hold_days = int(config.get("min_hold_days", 0))
 
         for i, today in enumerate(trading_days):
-            # Close positions opened yesterday using today's open price
-            if i > 0:
-                yesterday = trading_days[i - 1]
-                balance, closed_pnl = self._close_positions(
-                    run_id, positions, tickers, today, yesterday, balance, config
-                )
-                pnl_list.extend(closed_pnl)
+            # Check drawdown (on current mark-to-market value of positions + cash)
+            marked_value = balance
+            for ticker, pos in positions.items():
+                row = self._get_historical_row(ticker, today)
+                if row:
+                    marked_value += float(row["close"]) * pos["shares"]
 
-            # Check drawdown
-            if balance < peak_balance:
-                drawdown = (peak_balance - balance) / peak_balance * 100
+            if marked_value < peak_balance:
+                drawdown = (peak_balance - marked_value) / peak_balance * 100
                 if drawdown > config["risk_max_drawdown_pct"]:
                     print(f"[backtest] Drawdown limit hit on {today}. Stopping.")
                     break
-            peak_balance = max(peak_balance, balance)
+            peak_balance = max(peak_balance, marked_value)
 
             # Generate signals and trades for today
             all_snaps = {
@@ -148,61 +151,92 @@ class BacktestEngine:
                     continue
 
                 price = float(today_row["close"])
-                max_trade_value = balance * position_size_pct
-                shares = round(max_trade_value / price, 4) if price > 0 else 0
-                if shares <= 0:
-                    continue
-
-                total_trades += 1
-                trade_status = "approved" if approved_trade else "blocked"
-
-                dominant = next(
-                    (v for v in bundle.verdicts if v.strategy == bundle.dominant_strategy),
-                    bundle.verdicts[0],
-                )
-
-                insert_result = self.client.table("rht_backtest_trades").insert({
-                    "run_id": run_id,
-                    "ticker": ticker,
-                    "date": today.isoformat(),
-                    "action": action,
-                    "shares": shares,
-                    "price": price,
-                    "signal_scores": {
-                        "dominant_action": bundle.dominant_action,
-                        "dominant_strategy": bundle.dominant_strategy,
-                        "watchlist_score": bundle.watchlist_score,
-                        "buy_count": bundle.buy_count,
-                        "sell_count": bundle.sell_count,
-                        "sharpe": sharpe,
-                        "beta": beta,
-                    },
-                    "risk_label": label,
-                    "status": trade_status,
-                    "rationale": dominant.rationale,
-                }).execute()
 
                 if approved_trade:
                     approved += 1
-                    if action == "BUY":
+                    if action == "BUY" and ticker not in positions:
+                        # Only enter if we don't already hold this ticker
+                        max_trade_value = balance * position_size_pct
+                        shares = round(max_trade_value / price, 4) if price > 0 else 0
+                        if shares <= 0:
+                            continue
                         cost = shares * price
-                        if cost <= balance:
-                            balance -= cost
-                            trade_id = insert_result.data[0]["id"] if insert_result.data else None
-                            positions[ticker] = {
-                                "shares": shares,
-                                "cost_basis": price,
-                                "trade_id": trade_id,
-                                "open_date": today,
-                            }
-                    # SELL: close existing position if held, compute hold duration
+                        if cost > balance:
+                            continue
+                        total_trades += 1
+                        dominant = next(
+                            (v for v in bundle.verdicts if v.strategy == bundle.dominant_strategy),
+                            bundle.verdicts[0],
+                        )
+                        insert_result = self.client.table("rht_backtest_trades").insert({
+                            "run_id": run_id,
+                            "ticker": ticker,
+                            "date": today.isoformat(),
+                            "action": "BUY",
+                            "shares": shares,
+                            "price": price,
+                            "signal_scores": {
+                                "dominant_action": bundle.dominant_action,
+                                "dominant_strategy": bundle.dominant_strategy,
+                                "watchlist_score": bundle.watchlist_score,
+                                "buy_count": bundle.buy_count,
+                                "sell_count": bundle.sell_count,
+                                "sharpe": sharpe,
+                                "beta": beta,
+                            },
+                            "risk_label": label,
+                            "status": "approved",
+                            "rationale": dominant.rationale,
+                        }).execute()
+                        balance -= cost
+                        trade_id = insert_result.data[0]["id"] if insert_result.data else None
+                        positions[ticker] = {
+                            "shares": shares,
+                            "cost_basis": price,
+                            "trade_id": trade_id,
+                            "open_date": today,
+                        }
                     elif action == "SELL" and ticker in positions:
+                        # Enforce minimum hold period before selling
                         pos = positions[ticker]
                         hold_days = (today - pos["open_date"]).days
+                        if hold_days < min_hold_days:
+                            # Signal blocked by hold gate — log but don't close
+                            total_trades += 1
+                            blocked += 1
+                            continue
                         pnl = (price - pos["cost_basis"]) * pos["shares"]
                         balance += price * pos["shares"]
                         pnl_list.append(pnl)
                         tax_treatment = "long_term" if hold_days >= 365 else "short_term"
+                        total_trades += 1
+                        dominant = next(
+                            (v for v in bundle.verdicts if v.strategy == bundle.dominant_strategy),
+                            bundle.verdicts[0],
+                        )
+                        self.client.table("rht_backtest_trades").insert({
+                            "run_id": run_id,
+                            "ticker": ticker,
+                            "date": today.isoformat(),
+                            "action": "SELL",
+                            "shares": pos["shares"],
+                            "price": price,
+                            "pnl": round(pnl, 2),
+                            "hold_days": hold_days,
+                            "tax_treatment": tax_treatment,
+                            "signal_scores": {
+                                "dominant_action": bundle.dominant_action,
+                                "dominant_strategy": bundle.dominant_strategy,
+                                "watchlist_score": bundle.watchlist_score,
+                                "buy_count": bundle.buy_count,
+                                "sell_count": bundle.sell_count,
+                                "sharpe": sharpe,
+                                "beta": beta,
+                            },
+                            "risk_label": label,
+                            "status": "approved",
+                            "rationale": dominant.rationale,
+                        }).execute()
                         if pos.get("trade_id"):
                             self.client.table("rht_backtest_trades").update({
                                 "pnl": round(pnl, 2),
@@ -210,10 +244,40 @@ class BacktestEngine:
                                 "tax_treatment": tax_treatment,
                             }).eq("id", pos["trade_id"]).execute()
                         del positions[ticker]
+                    else:
+                        # BUY when already holding, or SELL when not holding — skip
+                        pass
                 else:
+                    total_trades += 1
                     blocked += 1
+                    shares = round(balance * position_size_pct / price, 4) if price > 0 else 0
+                    if shares > 0:
+                        dominant = next(
+                            (v for v in bundle.verdicts if v.strategy == bundle.dominant_strategy),
+                            bundle.verdicts[0],
+                        )
+                        self.client.table("rht_backtest_trades").insert({
+                            "run_id": run_id,
+                            "ticker": ticker,
+                            "date": today.isoformat(),
+                            "action": action,
+                            "shares": shares,
+                            "price": price,
+                            "signal_scores": {
+                                "dominant_action": bundle.dominant_action,
+                                "dominant_strategy": bundle.dominant_strategy,
+                                "watchlist_score": bundle.watchlist_score,
+                                "buy_count": bundle.buy_count,
+                                "sell_count": bundle.sell_count,
+                                "sharpe": sharpe,
+                                "beta": beta,
+                            },
+                            "risk_label": label,
+                            "status": "blocked",
+                            "rationale": dominant.rationale,
+                        }).execute()
 
-        # Close any remaining open positions at end-date price
+        # Force-close any remaining open positions at the last available price
         if trading_days:
             last_day = trading_days[-1]
             balance, final_pnl = self._close_positions(
