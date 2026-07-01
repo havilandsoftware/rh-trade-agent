@@ -123,6 +123,12 @@ def evaluate(
                     signals={"error": str(exc)},
                 ))
 
+    # Sentiment strategy uses snapshot.sentiment — runs without price-history minimum
+    latest_snapshot = snapshots[-1] if snapshots else None
+    sentiment_verdict = _sentiment_strategy(latest_snapshot)
+    if sentiment_verdict is not None:
+        verdicts.append(sentiment_verdict)
+
     # Build a partial bundle from math strategies, then augment with ML inference
     partial = _aggregate(ticker, verdicts)
     ml_verdict = _ml_inference_strategy(partial)
@@ -345,6 +351,50 @@ def _linear_algebra_strategy(
         rationale=rationale,
         signals={"eigenvector_score": eig, "concentration_score": conc, "dominant_factor_variance_pct": var_pct},
     )
+
+
+def _sentiment_strategy(snapshot: "MarketSnapshot | None") -> "StrategyVerdict | None":
+    """
+    News sentiment signal via VADER scores stored in MarketSnapshot.sentiment.
+    Score is 0.0–1.0 (0.5 = neutral).  Only fires if score deviates meaningfully.
+
+    Bullish  (score > 0.62): BUY  — positive news flow
+    Bearish  (score < 0.38): SELL — negative news flow
+    Neutral: returns None (no vote, doesn't dilute math strategies)
+    """
+    if snapshot is None:
+        return None
+
+    sent = snapshot.sentiment
+    if not sent:
+        return None
+
+    # Average reddit_score and x_score (both store same VADER value in backtest)
+    scores = [v for v in [sent.get("reddit_score"), sent.get("x_score")] if v is not None]
+    if not scores:
+        return None
+
+    score = sum(scores) / len(scores)
+
+    if score > 0.62:
+        conviction = float(np.clip((score - 0.62) / 0.38, 0.1, 0.6))
+        return StrategyVerdict(
+            strategy="sentiment",
+            action="BUY",
+            conviction=conviction,
+            rationale=f"Positive news sentiment: score={score:.3f} (VADER).",
+            signals={"sentiment_score": score},
+        )
+    elif score < 0.38:
+        conviction = float(np.clip((0.38 - score) / 0.38, 0.1, 0.6))
+        return StrategyVerdict(
+            strategy="sentiment",
+            action="SELL",
+            conviction=conviction,
+            rationale=f"Negative news sentiment: score={score:.3f} (VADER).",
+            signals={"sentiment_score": score},
+        )
+    return None
 
 
 # ------------------------------------------------------------------ #

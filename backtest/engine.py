@@ -111,6 +111,9 @@ class BacktestEngine:
                     break
             peak_balance = max(peak_balance, marked_value)
 
+            # Write daily snapshot (time-series for equity curve + macro context)
+            self._write_daily_snapshot(run_id, today, balance, marked_value, positions, tickers)
+
             # Generate signals and trades for today
             all_snaps = {
                 t: self._build_snapshots(t, today, lookback_days=60)
@@ -398,11 +401,27 @@ class BacktestEngine:
         if isinstance(news, str):
             news = json.loads(news)
 
-        sentiment = None
-        if news:
+        # Try per-date sentiment cache first (VADER-scored headlines)
+        sentiment_score: float | None = None
+        try:
+            sent_row = (
+                self.client.table("rht_sentiment_cache")
+                .select("score")
+                .eq("ticker", ticker)
+                .eq("date", latest["date"])
+                .limit(1)
+                .execute()
+            )
+            if sent_row.data:
+                sentiment_score = float(sent_row.data[0]["score"])
+        except Exception:
+            pass
+
+        if sentiment_score is None and news:
             scores = [n.get("sentiment_score", 0.5) for n in news]
-            avg = sum(scores) / len(scores) if scores else 0.5
-            sentiment = {"reddit_score": avg, "x_score": avg}
+            sentiment_score = sum(scores) / len(scores) if scores else 0.5
+
+        sentiment = {"reddit_score": sentiment_score or 0.5, "x_score": sentiment_score or 0.5} if sentiment_score is not None else None
 
         from datetime import datetime, timezone
         return [MarketSnapshot(
@@ -414,6 +433,87 @@ class BacktestEngine:
             sentiment=sentiment,
             macro=latest.get("macro"),
         )]
+
+    def _write_daily_snapshot(
+        self,
+        run_id: str,
+        day: date,
+        cash: float,
+        portfolio_value: float,
+        positions: dict,
+        tickers: list[str],
+    ):
+        unrealised = portfolio_value - cash
+        open_pos = len(positions)
+
+        # Collect macro data (VIX, yield curve) from any available ticker
+        vix = yield_curve = None
+        macro_row = None
+        for t in tickers:
+            row = self._get_macro_row(t, day)
+            if row:
+                macro_row = row
+                break
+        if macro_row:
+            macro = macro_row if isinstance(macro_row, dict) else {}
+            vix = macro.get("vix")
+            yield_curve = macro.get("yield_curve")
+
+        # Mean VADER sentiment across held tickers
+        sentiment_avg = None
+        if positions:
+            scores = []
+            for t in positions:
+                try:
+                    row = (
+                        self.client.table("rht_sentiment_cache")
+                        .select("score")
+                        .eq("ticker", t)
+                        .eq("date", day.isoformat())
+                        .limit(1)
+                        .execute()
+                    )
+                    if row.data:
+                        scores.append(float(row.data[0]["score"]))
+                except Exception:
+                    pass
+            if scores:
+                sentiment_avg = round(sum(scores) / len(scores), 4)
+
+        try:
+            self.client.table("rht_run_daily_snapshots").upsert({
+                "run_id": run_id,
+                "date": day.isoformat(),
+                "portfolio_value": round(portfolio_value, 2),
+                "cash": round(cash, 2),
+                "unrealised_pnl": round(unrealised, 2),
+                "open_positions": open_pos,
+                "sentiment_avg": sentiment_avg,
+                "vix": vix,
+                "yield_curve": yield_curve,
+            }, on_conflict="run_id,date").execute()
+        except Exception:
+            pass
+
+    def _get_macro_row(self, ticker: str, day: date) -> dict | None:
+        try:
+            result = (
+                self.client.table("rht_historical_data")
+                .select("macro")
+                .eq("ticker", ticker)
+                .eq("date", day.isoformat())
+                .limit(1)
+                .execute()
+            )
+            if result.data:
+                macro = result.data[0].get("macro") or {}
+                if isinstance(macro, str):
+                    import json
+                    macro = json.loads(macro)
+                return macro
+        except Exception:
+            pass
+        return None
 
     def _get_historical_row(self, ticker: str, day: date) -> dict | None:
         result = (

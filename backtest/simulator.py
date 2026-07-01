@@ -456,6 +456,73 @@ def _render_sim(sim_state: dict) -> Layout:
     return layout
 
 
+# ─── Persistent state helpers ─────────────────────────────────────────────────
+
+def _load_prior_state(client) -> dict:
+    """
+    Load all prior learnings and completed run records from the DB.
+    Returns:
+      {
+        "learnings":   [(run_number, text), ...],   oldest first
+        "run_history": [run_dict, ...],             last 20 runs
+        "last_config": dict | None                  strategy config of most recent run
+      }
+    """
+    # Learnings
+    learnings: list[tuple[int, str]] = []
+    try:
+        rows = (
+            client.table("rht_agent_memory")
+            .select("content,created_at")
+            .eq("agent_name", "simulator")
+            .eq("memory_type", "learning")
+            .order("created_at")
+            .limit(500)
+            .execute()
+        )
+        for row in (rows.data or []):
+            content = row.get("content", "")
+            # Format stored: "[Sim Run N] text"
+            if content.startswith("[Sim Run "):
+                try:
+                    run_num = int(content.split("]")[0].replace("[Sim Run ", ""))
+                    text = content.split("] ", 1)[1]
+                    learnings.append((run_num, text))
+                except (ValueError, IndexError):
+                    learnings.append((0, content))
+            else:
+                learnings.append((0, content))
+    except Exception:
+        pass
+
+    # Recent run history (for hill-climbing context)
+    run_history: list[dict] = []
+    last_config: dict | None = None
+    try:
+        rows = (
+            client.table("rht_backtest_runs")
+            .select("*")
+            .eq("status", "complete")
+            .order("created_at", desc=True)
+            .limit(20)
+            .execute()
+        )
+        for row in reversed(rows.data or []):  # oldest first
+            run_history.append(row)
+        if run_history:
+            last_config = run_history[-1].get("strategy_config")
+    except Exception:
+        pass
+
+    return {"learnings": learnings, "run_history": run_history, "last_config": last_config}
+
+
+def clear_learnings(client):
+    """Delete all simulator learnings from rht_agent_memory."""
+    client.table("rht_agent_memory").delete().eq("agent_name", "simulator").eq("memory_type", "learning").execute()
+    console.print("[yellow]All prior simulator learnings cleared.[/yellow]")
+
+
 # ─── Main simulator loop ───────────────────────────────────────────────────────
 
 def run_simulator(
@@ -488,10 +555,20 @@ def run_simulator(
     client = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
     engine = BacktestEngine(client)
 
-    current_config = {**DEFAULT_STRATEGY, **(strategy or {})}
-    run_history: list[dict] = []
-    all_learnings: list[tuple[int, str]] = []
-    balance = starting_balance
+    # ── Load prior learnings + config from DB ───────────────────────────────
+    prior = _load_prior_state(client)
+    current_config = {**DEFAULT_STRATEGY, **(prior["last_config"] or {}), **(strategy or {})}
+    run_history: list[dict] = prior["run_history"]
+    # all_learnings carries (run_number, text) — prior runs use negative indices
+    # so they sort before the current session's runs in the learnings feed
+    all_learnings: list[tuple[int, str]] = prior["learnings"]
+    balance = starting_balance  # caller sets this; does not carry over automatically
+
+    if prior["learnings"]:
+        console.print(
+            f"[dim]Loaded {len(prior['learnings'])} prior learnings and "
+            f"{len(prior['run_history'])} prior runs from DB.[/dim]"
+        )
 
     # ── Browser UI setup ────────────────────────────────────────────────────
     if browser:
@@ -862,8 +939,8 @@ Speed guide:
         """,
     )
     parser.add_argument("--runs", type=int, default=3, help="Number of simulation runs (default 3)")
-    parser.add_argument("--speed", type=float, default=20.0,
-                        help="Days per second (default 20, 0=unlimited)")
+    parser.add_argument("--speed", type=float, default=200.0,
+                        help="Days per second (default 200, 0=unlimited)")
     parser.add_argument("--balance", type=float, default=5000.0, help="Starting balance per run")
     parser.add_argument("--tickers", nargs="+", default=None,
                         help="Tickers to use (default: 20-stock universe)")
@@ -876,6 +953,8 @@ Speed guide:
     parser.add_argument("--browser", action="store_true",
                         help="Launch live browser UI instead of terminal Rich display")
     parser.add_argument("--port", type=int, default=7723, help="Port for browser UI server (default 7723)")
+    parser.add_argument("--clear-learnings", action="store_true",
+                        help="Wipe all accumulated simulator learnings from the DB before running")
     args = parser.parse_args()
 
     start = date.fromisoformat(args.start)
@@ -888,6 +967,13 @@ Speed guide:
         chosen_tickers = args.tickers
     else:
         chosen_tickers = TICKERS
+
+    if args.clear_learnings:
+        _client = create_client(
+            os.environ["SUPABASE_URL"],
+            os.environ["SUPABASE_SERVICE_KEY"],
+        )
+        clear_learnings(_client)
 
     if args.seed:
         console.print(f"\n[bold cyan]Seeding historical data[/bold cyan]  {args.start} → {args.end}")

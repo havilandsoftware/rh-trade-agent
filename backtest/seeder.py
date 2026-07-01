@@ -57,6 +57,10 @@ def seed_historical(
     # Fetch macro series once for the whole date range (keyed by date string)
     macro_by_date = _fetch_macro(start, end)
 
+    # Pre-seed sentiment cache for all tickers (one network fetch per ticker)
+    from backtest.sentiment import seed_sentiment_for_range
+    seed_sentiment_for_range(client, tickers, start, end, overwrite=overwrite)
+
     results = {}
     for ticker in tickers:
         rows_written = _seed_ticker(client, ticker, start, end, overwrite, macro_by_date, progress_callback)
@@ -150,6 +154,9 @@ def _seed_ticker(
         if close_val is None:
             continue
 
+        from backtest.sentiment import get_sentiment_for_date
+        sentiment_score = get_sentiment_for_date(client, ticker, trade_date)
+
         record = {
             "ticker": ticker,
             "date": date_str,
@@ -160,8 +167,8 @@ def _seed_ticker(
             "volume": int(_scalar(row, "Volume") or 0),
             "news": json.dumps([{
                 "headline": f"{ticker} — {date_str}",
-                "source": "stub",
-                "sentiment_score": 0.5,
+                "source": "vader",
+                "sentiment_score": sentiment_score,
                 "published_at": date_str,
             }]),
             "macro": json.dumps(macro_by_date.get(date_str, {})),
