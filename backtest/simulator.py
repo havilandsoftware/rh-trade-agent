@@ -384,10 +384,13 @@ def run_simulator(
     start_date: date | None = None,
     end_date: date | None = None,
     strategy: dict | None = None,
+    browser: bool = False,
+    port: int = 7723,
 ):
     """
     Run the simulator for num_runs iterations over the 3-year period.
     Each run learns from the last and adapts the strategy config.
+    Pass browser=True to launch a live browser UI instead of the Rich terminal UI.
     """
     from backtest.engine import BacktestEngine, DEFAULT_STRATEGY
     from rh_math.strategies import evaluate
@@ -395,7 +398,6 @@ def run_simulator(
     from rh_math.models import MarketSnapshot
 
     tickers = tickers or TICKERS
-    # Default: 3-year window ending at last seeded date
     if start_date is None:
         start_date = date(2021, 1, 1)
     if end_date is None:
@@ -406,8 +408,23 @@ def run_simulator(
 
     current_config = {**DEFAULT_STRATEGY, **(strategy or {})}
     run_history: list[dict] = []
-    all_learnings: list[tuple[int, str]] = []  # (run_number, learning_text)
+    all_learnings: list[tuple[int, str]] = []
     balance = starting_balance
+
+    # ── Browser UI setup ────────────────────────────────────────────────────
+    if browser:
+        from backtest import ui as bui
+        actual_port = bui.start(port)
+        console.print(f"\n[bold cyan]Browser UI:[/bold cyan] http://localhost:{actual_port}/")
+        console.print("[dim]Opening browser… (keep this terminal running)[/dim]\n")
+        time.sleep(0.4)
+        bui.open_browser(actual_port)
+        time.sleep(0.8)  # give browser time to connect before first events
+
+    def push(payload: dict):
+        if browser:
+            from backtest import ui as bui
+            bui.push_event(payload)
 
     sim_state = {
         "run_number": 1,
@@ -422,7 +439,7 @@ def run_simulator(
         "all_learnings": [],
     }
 
-    with Live(_render_sim(sim_state), refresh_per_second=10, screen=True) as live:
+    with Live(_render_sim(sim_state), refresh_per_second=10, screen=not browser) as live:
 
         for run_idx in range(num_runs):
             run_number = run_idx + 1
@@ -443,6 +460,15 @@ def run_simulator(
                 sim_state["status"] = f"[red]No data for {start_date}→{end_date}. Seed first.[/red]"
                 live.update(_render_sim(sim_state))
                 break
+
+            push({
+                "type": "run_start",
+                "run_number": run_number,
+                "total_runs": num_runs,
+                "total_days": len(trading_days),
+                "config": current_config,
+                "start_balance": balance,
+            })
 
             sim_state["balance_history"] = [balance]
             positions: dict[str, dict] = {}
@@ -470,6 +496,23 @@ def run_simulator(
                 sim_state["balance"] = mtm_balance
                 sim_state["balance_history"] = sim_state["balance_history"][-300:] + [mtm_balance]
                 live.update(_render_sim(sim_state))
+
+                push({
+                    "type": "day",
+                    "date": today.isoformat(),
+                    "balance": mtm_balance,
+                    "start_balance": starting_balance,
+                    "approved": approved,
+                    "blocked": blocked,
+                    "positions": {
+                        tk: {
+                            "hold_days": (today - pos["open_date"]).days,
+                            "entry_price": pos["cost_basis"],
+                            "shares": pos["shares"],
+                        }
+                        for tk, pos in positions.items()
+                    },
+                })
 
                 # Drawdown check on mark-to-market value
                 if mtm_balance < peak_balance:
@@ -552,6 +595,8 @@ def run_simulator(
                                 "trade_id": trade_id,
                                 "open_date": today,
                             }
+                            push({"type": "trade", "action": "BUY", "ticker": ticker,
+                                  "shares": shares, "price": price, "date": today.isoformat()})
                         elif action == "SELL" and ticker in positions:
                             pos = positions[ticker]
                             hold_days = (today - pos["open_date"]).days
@@ -598,6 +643,10 @@ def run_simulator(
                                     "hold_days": hold_days,
                                     "tax_treatment": tax_treatment,
                                 }).eq("id", pos["trade_id"]).execute()
+                            push({"type": "trade", "action": "SELL", "ticker": ticker,
+                                  "shares": pos["shares"], "price": price, "pnl": round(pnl, 2),
+                                  "hold_days": hold_days, "tax_treatment": tax_treatment,
+                                  "date": today.isoformat()})
                             del positions[ticker]
                     else:
                         total_trades += 1
@@ -640,9 +689,12 @@ def run_simulator(
             prev_stats = run_history[-2] if len(run_history) >= 2 else None
             learnings = extract_learnings(client, run_id, run_data, prev_stats)
 
+            push({"type": "run_complete", "run": run_data})
+
             # Persist learnings to DB + file
             for learning in learnings:
                 all_learnings.append((run_number, learning))
+                push({"type": "learning", "text": learning, "run_number": run_number})
                 try:
                     client.table("rht_agent_memory").insert({
                         "agent_name": "simulator",
@@ -676,11 +728,13 @@ def run_simulator(
                 sim_state["strategy_config"] = current_config
                 sim_state["status"] = f"Adapting strategy for run {run_number + 1}..."
                 live.update(_render_sim(sim_state))
-                time.sleep(1.5)  # Brief pause so user can read learnings
+                push({"type": "config_update", "config": current_config})
+                time.sleep(1.5)
 
         # Final summary
         sim_state["status"] = f"[bold green]Simulation complete — {num_runs} runs[/bold green]"
         live.update(_render_sim(sim_state))
+        push({"type": "done"})
         time.sleep(3)
 
     # Print summary outside Live context
@@ -730,6 +784,9 @@ Speed guide:
     parser.add_argument("--end", default="2023-12-31", help="End date YYYY-MM-DD")
     parser.add_argument("--seed", action="store_true", help="Seed historical data first")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing seed data")
+    parser.add_argument("--browser", action="store_true",
+                        help="Launch live browser UI instead of terminal Rich display")
+    parser.add_argument("--port", type=int, default=7723, help="Port for browser UI server (default 7723)")
     args = parser.parse_args()
 
     start = date.fromisoformat(args.start)
@@ -764,4 +821,6 @@ Speed guide:
         tickers=args.tickers,
         start_date=start,
         end_date=end,
+        browser=args.browser,
+        port=args.port,
     )
