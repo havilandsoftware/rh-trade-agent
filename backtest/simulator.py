@@ -1,0 +1,741 @@
+"""
+Multi-run simulator: runs a 3-year backtest repeatedly, learning from each run
+and adapting strategy config for the next. Each run replays at a configurable
+speed (days/second). Extracts learnings after every run and feeds them into the
+next run's config.
+
+Goal: reach $1,000,000 from a starting balance while minimising tax
+(prefer long-term holds, accumulate short-term losses to offset gains).
+
+Usage:
+    uv run python -m backtest.simulator
+    uv run python -m backtest.simulator --runs 5 --speed 30 --balance 5000
+    uv run python -m backtest.simulator --speed 1  # 1 day/sec, very visual
+"""
+import os
+import time
+import json
+import argparse
+from datetime import date, timedelta
+from dotenv import load_dotenv
+from supabase import create_client
+
+from rich.console import Console
+from rich.live import Live
+from rich.layout import Layout
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+from rich import box
+
+load_dotenv()
+console = Console()
+
+TARGET_BALANCE = 1_000_000.0
+TICKERS = ["AAPL", "NVDA", "MSFT", "TSLA", "SPY"]
+
+# Param search space — simulator nudges these between runs based on learnings
+PARAM_BOUNDS = {
+    "min_buy_conviction":    (0.2, 0.7),
+    "risk_min_sharpe":       (0.3, 1.2),
+    "risk_max_per_trade_pct": (3.0, 10.0),
+    "risk_max_drawdown_pct": (10.0, 35.0),
+    "min_sell_strategies":   (1, 3),
+}
+
+BASE_STRATEGY = {
+    "min_buy_conviction": 0.3,
+    "min_sell_strategies": 1,
+    "risk_min_sharpe": 0.5,
+    "risk_vol_ceiling": 0.85,
+    "risk_min_label": "HIGH",
+    "risk_max_per_trade_pct": 5.0,
+    "risk_max_drawdown_pct": 20.0,
+}
+
+
+# ─── Learning extraction ───────────────────────────────────────────────────────
+
+def extract_learnings(client, run_id: str, run_stats: dict, prev_stats: dict | None) -> list[str]:
+    """Analyse a completed run and produce a list of learning strings."""
+    learnings = []
+    ret = run_stats.get("total_return_pct", 0)
+    dd = run_stats.get("max_drawdown_pct", 0)
+    wr = run_stats.get("win_rate_pct", 0)
+    approved = run_stats.get("approved_trades", 0)
+    blocked = run_stats.get("blocked_trades", 0)
+    config = run_stats.get("strategy_config", {})
+
+    # Compare to previous run
+    if prev_stats:
+        prev_ret = prev_stats.get("total_return_pct", 0)
+        delta = ret - prev_ret
+        if delta > 0:
+            learnings.append(
+                f"Return improved by {delta:.2f}pp vs prior run. "
+                f"Config that improved: min_buy_conviction={config.get('min_buy_conviction')}, "
+                f"risk_min_sharpe={config.get('risk_min_sharpe')}."
+            )
+        else:
+            learnings.append(
+                f"Return declined by {abs(delta):.2f}pp vs prior run — reverting toward prior config."
+            )
+
+    # Drawdown analysis
+    if dd > 15:
+        learnings.append(
+            f"High drawdown ({dd:.1f}%) — tighten risk_min_sharpe or reduce risk_max_per_trade_pct."
+        )
+    elif dd < 3:
+        learnings.append(
+            f"Low drawdown ({dd:.1f}%) with return {ret:.1f}% — may have room to increase position size."
+        )
+
+    # Win rate
+    if wr < 45:
+        learnings.append(
+            f"Win rate {wr:.1f}% is below 45% — raise min_buy_conviction to filter weak signals."
+        )
+    elif wr > 65:
+        learnings.append(
+            f"Win rate {wr:.1f}% is strong — strategy conviction thresholds are well-calibrated."
+        )
+
+    # Block rate
+    total = approved + blocked
+    block_rate = blocked / total * 100 if total > 0 else 0
+    if block_rate > 25:
+        learnings.append(
+            f"Block rate {block_rate:.0f}% is high — risk gates may be too conservative, "
+            f"consider loosening risk_min_sharpe or risk_min_label."
+        )
+
+    # Tax efficiency: check long-term vs short-term split from description
+    desc = run_stats.get("description", "")
+    if "LT gains" in desc:
+        try:
+            lt_part = desc.split("LT gains: $")[1].split(" ")[0]
+            st_part = desc.split("ST gains: $")[1].split(" ")[0]
+            lt_val = float(lt_part)
+            st_val = float(st_part)
+            if st_val > 0 and lt_val / (st_val + lt_val) < 0.2:
+                learnings.append(
+                    f"Only {lt_val/(st_val+lt_val)*100:.0f}% of gains are long-term — "
+                    f"holding positions longer reduces tax burden significantly."
+                )
+            elif lt_val > st_val:
+                learnings.append(
+                    f"Good tax efficiency: {lt_val/(st_val+lt_val)*100:.0f}% of gains are long-term "
+                    f"(taxed at ~25% vs ~42% short-term)."
+                )
+        except (IndexError, ValueError):
+            pass
+
+    # Strategy dominance from trades
+    try:
+        trades = client.table("rht_backtest_trades").select(
+            "signal_scores"
+        ).eq("run_id", run_id).eq("status", "approved").limit(200).execute()
+        dom_counts: dict[str, int] = {}
+        for tr in (trades.data or []):
+            ss = tr.get("signal_scores") or {}
+            dom = ss.get("dominant_strategy", "unknown")
+            dom_counts[dom] = dom_counts.get(dom, 0) + 1
+        if dom_counts:
+            top = max(dom_counts, key=dom_counts.get)
+            pct = dom_counts[top] / sum(dom_counts.values()) * 100
+            learnings.append(
+                f"Dominant strategy: {top} ({pct:.0f}% of approved trades). "
+                + (f"Other strategies: {', '.join(f'{k}:{v}' for k,v in dom_counts.items() if k != top)}.")
+            )
+    except Exception:
+        pass
+
+    return learnings
+
+
+def adapt_strategy(current: dict, learnings: list[str], run_history: list[dict]) -> dict:
+    """
+    Produce the next run's strategy config by nudging parameters based on learnings.
+    Uses simple hill-climbing: if last run improved, continue in same direction;
+    if it degraded, revert halfway toward the best historical config.
+    """
+    next_config = dict(current)
+
+    if len(run_history) < 2:
+        # First adaptation — make modest improvements
+        if any("win rate" in l and "below 45%" in l for l in learnings):
+            next_config["min_buy_conviction"] = min(
+                PARAM_BOUNDS["min_buy_conviction"][1],
+                current.get("min_buy_conviction", 0.3) + 0.05,
+            )
+        if any("High drawdown" in l for l in learnings):
+            next_config["risk_min_sharpe"] = min(
+                PARAM_BOUNDS["risk_min_sharpe"][1],
+                current.get("risk_min_sharpe", 0.5) + 0.1,
+            )
+        if any("room to increase position size" in l for l in learnings):
+            next_config["risk_max_per_trade_pct"] = min(
+                PARAM_BOUNDS["risk_max_per_trade_pct"][1],
+                current.get("risk_max_per_trade_pct", 5.0) + 0.5,
+            )
+        if any("holding positions longer" in l for l in learnings):
+            # Raise conviction threshold to take fewer, better trades (held longer)
+            next_config["min_buy_conviction"] = min(
+                PARAM_BOUNDS["min_buy_conviction"][1],
+                current.get("min_buy_conviction", 0.3) + 0.03,
+            )
+        if any("too conservative" in l for l in learnings):
+            next_config["risk_min_sharpe"] = max(
+                PARAM_BOUNDS["risk_min_sharpe"][0],
+                current.get("risk_min_sharpe", 0.5) - 0.05,
+            )
+        return next_config
+
+    # Compare last two runs
+    last = run_history[-1]
+    prev = run_history[-2]
+    last_ret = last.get("total_return_pct", 0)
+    prev_ret = prev.get("total_return_pct", 0)
+
+    if last_ret < prev_ret:
+        # Degraded — blend back toward best historical config
+        best = max(run_history, key=lambda r: r.get("total_return_pct", 0))
+        best_cfg = best.get("strategy_config", {})
+        for key in PARAM_BOUNDS:
+            cur_val = current.get(key, BASE_STRATEGY.get(key, 0))
+            best_val = best_cfg.get(key, cur_val)
+            # Move 40% toward best
+            if isinstance(cur_val, float):
+                next_config[key] = round(cur_val + 0.4 * (best_val - cur_val), 3)
+            else:
+                next_config[key] = best_val
+    else:
+        # Improving — keep direction, small nudge
+        for learning in learnings:
+            if "win rate" in learning and "below 45%" in learning:
+                next_config["min_buy_conviction"] = min(
+                    PARAM_BOUNDS["min_buy_conviction"][1],
+                    current.get("min_buy_conviction", 0.3) + 0.04,
+                )
+            if "High drawdown" in learning:
+                next_config["risk_min_sharpe"] = min(
+                    PARAM_BOUNDS["risk_min_sharpe"][1],
+                    current.get("risk_min_sharpe", 0.5) + 0.08,
+                )
+            if "room to increase position size" in learning:
+                next_config["risk_max_per_trade_pct"] = min(
+                    PARAM_BOUNDS["risk_max_per_trade_pct"][1],
+                    current.get("risk_max_per_trade_pct", 5.0) + 0.5,
+                )
+            if "holding positions longer" in learning:
+                next_config["min_buy_conviction"] = min(
+                    PARAM_BOUNDS["min_buy_conviction"][1],
+                    current.get("min_buy_conviction", 0.3) + 0.03,
+                )
+
+    # Clamp all to bounds
+    for key, (lo, hi) in PARAM_BOUNDS.items():
+        if key in next_config:
+            val = next_config[key]
+            if isinstance(val, float):
+                next_config[key] = round(max(lo, min(hi, val)), 3)
+            else:
+                next_config[key] = max(int(lo), min(int(hi), int(val)))
+
+    return next_config
+
+
+# ─── Terminal UI ───────────────────────────────────────────────────────────────
+
+SPARK_CHARS = "▁▂▃▄▅▆▇█"
+
+def _sparkline(values: list[float], width: int = 40) -> str:
+    if len(values) < 2:
+        return "─" * min(width, len(values) or 1)
+    lo, hi = min(values), max(values)
+    rng = hi - lo or 1
+    sampled = values[-width:] if len(values) > width else values
+    return "".join(SPARK_CHARS[min(7, int((v - lo) / rng * 7))] for v in sampled)
+
+
+def _color_pct(pct: float) -> str:
+    if pct > 0:
+        return f"[green]+{pct:.2f}%[/green]"
+    if pct < 0:
+        return f"[red]{pct:.2f}%[/red]"
+    return f"[dim]{pct:.2f}%[/dim]"
+
+
+def _render_sim(sim_state: dict) -> Layout:
+    layout = Layout()
+    layout.split_column(
+        Layout(name="header", size=3),
+        Layout(name="main"),
+        Layout(name="learnings", size=10),
+    )
+    layout["main"].split_row(
+        Layout(name="left", ratio=2),
+        Layout(name="right", ratio=3),
+    )
+    layout["main"]["left"].split_column(
+        Layout(name="equity", size=10),
+        Layout(name="config"),
+    )
+
+    # Header
+    run_n = sim_state.get("run_number", 1)
+    total_runs = sim_state.get("total_runs", "?")
+    day_str = sim_state.get("current_day", "—")
+    status = sim_state.get("status", "")
+    balance = sim_state.get("balance", 0)
+    start_bal = sim_state.get("start_balance", 5000)
+    pct = (balance - start_bal) / start_bal * 100 if start_bal else 0
+    goal_pct = balance / TARGET_BALANCE * 100
+
+    header = Text()
+    header.append(f" ⚡ Simulator", style="bold cyan")
+    header.append(f"  Run {run_n}/{total_runs}", style="bold white")
+    header.append(f"  {day_str}", style="dim")
+    header.append(f"  {status}", style="italic dim")
+    header.append(f"  Goal: {goal_pct:.2f}% of $1M", style="bold yellow")
+    layout["header"].update(Panel(header, style="cyan"))
+
+    # Equity
+    hist = sim_state.get("balance_history", [start_bal])
+    spark = _sparkline(hist, width=50)
+    color = "green" if balance >= start_bal else "red"
+    eq_text = Text()
+    eq_text.append(f"${balance:>12,.2f}  ", style=f"bold {color}")
+    eq_text.append(_color_pct(pct))
+    eq_text.append(f"\n\n[{color}]{spark}[/{color}]")
+    layout["equity"].update(Panel(eq_text, title="[bold]Equity[/bold]", border_style="dim"))
+
+    # Config panel
+    cfg = sim_state.get("strategy_config", {})
+    cfg_table = Table.grid(padding=(0, 2))
+    cfg_table.add_column(style="dim", justify="right")
+    cfg_table.add_column(style="cyan")
+    cfg_table.add_row("conviction", f"{cfg.get('min_buy_conviction', '?')}")
+    cfg_table.add_row("sharpe gate", f"{cfg.get('risk_min_sharpe', '?')}")
+    cfg_table.add_row("position%", f"{cfg.get('risk_max_per_trade_pct', '?')}%")
+    cfg_table.add_row("max drawdown", f"{cfg.get('risk_max_drawdown_pct', '?')}%")
+    layout["config"].update(Panel(cfg_table, title="[bold]Strategy Config[/bold]", border_style="dim"))
+
+    # Run history table
+    history = sim_state.get("run_history", [])
+    hist_table = Table(box=box.SIMPLE_HEAVY, show_header=True, header_style="bold dim",
+                       show_edge=False, padding=(0, 1))
+    hist_table.add_column("#", width=3, style="dim")
+    hist_table.add_column("Period", width=22)
+    hist_table.add_column("Return", justify="right", width=9)
+    hist_table.add_column("Win%", justify="right", width=6)
+    hist_table.add_column("DD%", justify="right", width=6)
+    hist_table.add_column("ST tax", justify="right", width=9)
+    hist_table.add_column("LT tax", justify="right", width=9)
+    hist_table.add_column("After-tax", justify="right", width=10)
+    hist_table.add_column("Final bal", justify="right", width=12)
+
+    for i, r in enumerate(history[-10:], 1):
+        ret = r.get("total_return_pct", 0)
+        ret_style = "green" if ret > 0 else "red"
+        desc = r.get("description", "")
+        st_tax = lt_tax = after_tax = "—"
+        try:
+            if "ST gains" in desc:
+                st_tax = "$" + desc.split("tax ~$")[1].split(")")[0]
+                lt_tax = "$" + desc.split("tax ~$")[2].split(")")[0]
+                after_tax = "$" + desc.split("Net after-tax: $")[1]
+        except (IndexError, ValueError):
+            pass
+        hist_table.add_row(
+            str(i),
+            f"{r.get('start_date','')} → {r.get('end_date','')}",
+            Text(f"{ret:+.2f}%", style=ret_style),
+            f"{r.get('win_rate_pct', 0):.1f}%",
+            f"{r.get('max_drawdown_pct', 0):.1f}%",
+            st_tax,
+            lt_tax,
+            after_tax,
+            f"${r.get('final_balance', 0):,.2f}",
+        )
+
+    if not history:
+        hist_table.add_row("—", "—", "—", "—", "—", "—", "—", "—", "—")
+
+    layout["right"].update(Panel(hist_table, title="[bold]Run History[/bold]", border_style="dim"))
+
+    # Learnings feed
+    all_learnings = sim_state.get("all_learnings", [])
+    recent = all_learnings[-6:] if all_learnings else []
+    learn_text = Text()
+    for i, (run_n_l, learning) in enumerate(reversed(recent)):
+        learn_text.append(f"[Run {run_n_l}] ", style="bold cyan")
+        learn_text.append(learning + "\n", style="dim")
+    if not recent:
+        learn_text.append("Learnings will appear after the first run completes.", style="dim")
+    layout["learnings"].update(Panel(learn_text, title="[bold]Learnings Feed[/bold]", border_style="dim"))
+
+    return layout
+
+
+# ─── Main simulator loop ───────────────────────────────────────────────────────
+
+def run_simulator(
+    num_runs: int = 3,
+    speed: float = 20.0,          # days/second (0 = as fast as possible)
+    starting_balance: float = 5000.0,
+    tickers: list[str] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    strategy: dict | None = None,
+):
+    """
+    Run the simulator for num_runs iterations over the 3-year period.
+    Each run learns from the last and adapts the strategy config.
+    """
+    from backtest.engine import BacktestEngine, DEFAULT_STRATEGY
+    from rh_math.strategies import evaluate
+    from agents.arbitrator import _compute_risk_label, _should_approve
+    from rh_math.models import MarketSnapshot
+
+    tickers = tickers or TICKERS
+    # Default: 3-year window ending at last seeded date
+    if start_date is None:
+        start_date = date(2021, 1, 1)
+    if end_date is None:
+        end_date = date(2023, 12, 31)
+
+    client = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
+    engine = BacktestEngine(client)
+
+    current_config = {**DEFAULT_STRATEGY, **(strategy or {})}
+    run_history: list[dict] = []
+    all_learnings: list[tuple[int, str]] = []  # (run_number, learning_text)
+    balance = starting_balance
+
+    sim_state = {
+        "run_number": 1,
+        "total_runs": num_runs,
+        "current_day": "—",
+        "status": "Starting...",
+        "balance": balance,
+        "start_balance": starting_balance,
+        "balance_history": [balance],
+        "strategy_config": current_config,
+        "run_history": [],
+        "all_learnings": [],
+    }
+
+    with Live(_render_sim(sim_state), refresh_per_second=10, screen=True) as live:
+
+        for run_idx in range(num_runs):
+            run_number = run_idx + 1
+            sim_state["run_number"] = run_number
+            sim_state["strategy_config"] = current_config
+            sim_state["status"] = f"Creating run {run_number}..."
+            live.update(_render_sim(sim_state))
+
+            run_name = f"Sim Run {run_number} — {start_date} → {end_date}"
+            run_id = engine._create_run(
+                run_name, "", tickers, start_date, end_date, balance, current_config
+            )
+            engine._mark_status(run_id, "running")
+
+            # ── Instrumented replay with speed control ──────────────────
+            trading_days = engine._get_trading_days(tickers, start_date, end_date)
+            if not trading_days:
+                sim_state["status"] = f"[red]No data for {start_date}→{end_date}. Seed first.[/red]"
+                live.update(_render_sim(sim_state))
+                break
+
+            sim_state["balance_history"] = [balance]
+            positions: dict[str, dict] = {}
+            peak_balance = balance
+            total_trades = approved = blocked = 0
+            pnl_list: list[float] = []
+
+            delay = 1.0 / speed if speed > 0 else 0.0
+
+            for i, today in enumerate(trading_days):
+                sim_state["current_day"] = today.isoformat()
+                sim_state["status"] = (
+                    f"Day {i+1}/{len(trading_days)}  "
+                    f"{'▶' if speed > 0 else '⚡'} {speed:.0f}d/s"
+                )
+                sim_state["balance"] = balance
+                sim_state["balance_history"] = sim_state["balance_history"][-300:] + [balance]
+                live.update(_render_sim(sim_state))
+
+                # Close yesterday's positions
+                if i > 0:
+                    yesterday = trading_days[i - 1]
+                    balance, closed_pnl = engine._close_positions(
+                        run_id, positions, tickers, today, yesterday, balance, current_config
+                    )
+                    pnl_list.extend(closed_pnl)
+
+                # Drawdown check
+                if balance < peak_balance:
+                    dd = (peak_balance - balance) / peak_balance * 100
+                    if dd > current_config["risk_max_drawdown_pct"]:
+                        sim_state["status"] = f"[red]Drawdown {dd:.1f}% — halting run[/red]"
+                        live.update(_render_sim(sim_state))
+                        break
+                peak_balance = max(peak_balance, balance)
+
+                all_snaps = {t: engine._build_snapshots(t, today) for t in tickers}
+
+                for ticker in tickers:
+                    snaps = all_snaps.get(ticker, [])
+                    if not snaps:
+                        continue
+                    bundle = evaluate(ticker, snaps, all_snaps)
+                    if not bundle.verdicts:
+                        continue
+                    action = engine._decide_action(bundle, current_config)
+                    if action is None:
+                        continue
+                    sharpe = engine._extract_sharpe(bundle)
+                    if sharpe is None:
+                        continue
+                    beta = engine._extract_beta(bundle)
+
+                    position_pct = current_config["risk_max_per_trade_pct"] / 100
+                    label = _compute_risk_label(
+                        beta=max(beta, 0.5),
+                        position_size_pct=position_pct,
+                        vol_ceiling=current_config["risk_vol_ceiling"],
+                        sharpe=sharpe,
+                        min_sharpe=current_config["risk_min_sharpe"],
+                    )
+                    approved_trade = _should_approve(label, current_config["risk_min_label"]) and label != "BLOCKED"
+
+                    today_row = engine._get_historical_row(ticker, today)
+                    if not today_row:
+                        continue
+                    price = float(today_row["close"])
+                    shares = round(balance * position_pct / price, 4) if price > 0 else 0
+                    if shares <= 0:
+                        continue
+
+                    total_trades += 1
+                    trade_status = "approved" if approved_trade else "blocked"
+
+                    dominant = next(
+                        (v for v in bundle.verdicts if v.strategy == bundle.dominant_strategy),
+                        bundle.verdicts[0],
+                    )
+                    insert_result = client.table("rht_backtest_trades").insert({
+                        "run_id": run_id,
+                        "ticker": ticker,
+                        "date": today.isoformat(),
+                        "action": action,
+                        "shares": shares,
+                        "price": price,
+                        "signal_scores": {
+                            "dominant_action": bundle.dominant_action,
+                            "dominant_strategy": bundle.dominant_strategy,
+                            "watchlist_score": bundle.watchlist_score,
+                            "buy_count": bundle.buy_count,
+                            "sell_count": bundle.sell_count,
+                            "sharpe": sharpe,
+                            "beta": beta,
+                        },
+                        "risk_label": label,
+                        "status": trade_status,
+                        "rationale": dominant.rationale,
+                    }).execute()
+
+                    if approved_trade:
+                        approved += 1
+                        if action == "BUY":
+                            cost = shares * price
+                            if cost <= balance:
+                                balance -= cost
+                                trade_id = insert_result.data[0]["id"] if insert_result.data else None
+                                positions[ticker] = {
+                                    "shares": shares,
+                                    "cost_basis": price,
+                                    "trade_id": trade_id,
+                                    "open_date": today,
+                                }
+                        elif action == "SELL" and ticker in positions:
+                            pos = positions[ticker]
+                            hold_days = (today - pos["open_date"]).days
+                            pnl = (price - pos["cost_basis"]) * pos["shares"]
+                            balance += price * pos["shares"]
+                            pnl_list.append(pnl)
+                            tax_treatment = "long_term" if hold_days >= 365 else "short_term"
+                            if pos.get("trade_id"):
+                                client.table("rht_backtest_trades").update({
+                                    "pnl": round(pnl, 2),
+                                    "hold_days": hold_days,
+                                    "tax_treatment": tax_treatment,
+                                }).eq("id", pos["trade_id"]).execute()
+                            del positions[ticker]
+                    else:
+                        blocked += 1
+
+                if delay > 0:
+                    time.sleep(delay)
+
+            # Close remaining positions at end of run
+            if trading_days:
+                last_day = trading_days[-1]
+                balance, final_pnl = engine._close_positions(
+                    run_id, positions, tickers, last_day, last_day, balance, current_config
+                )
+                pnl_list.extend(final_pnl)
+
+            # Finalize
+            wins = [p for p in pnl_list if p > 0]
+            total_return_pct = (balance - starting_balance) / starting_balance * 100
+            max_dd = engine._compute_max_drawdown(run_id)
+            stats = {
+                "final_balance": balance,
+                "total_return_pct": total_return_pct,
+                "win_rate_pct": (len(wins) / len(pnl_list) * 100) if pnl_list else 0.0,
+                "max_drawdown_pct": max_dd,
+                "total_trades": total_trades,
+                "approved_trades": approved,
+                "blocked_trades": blocked,
+            }
+            engine._finalize_run(run_id, stats)
+            engine._mark_status(run_id, "complete")
+
+            # Fetch full run record (includes description with tax breakdown)
+            run_record = client.table("rht_backtest_runs").select("*").eq("id", run_id).limit(1).execute()
+            run_data = run_record.data[0] if run_record.data else {}
+            run_data["strategy_config"] = current_config
+            run_history.append(run_data)
+
+            # Extract learnings
+            prev_stats = run_history[-2] if len(run_history) >= 2 else None
+            learnings = extract_learnings(client, run_id, run_data, prev_stats)
+
+            # Persist learnings to DB + file
+            for learning in learnings:
+                all_learnings.append((run_number, learning))
+                try:
+                    client.table("rht_agent_memory").insert({
+                        "agent_name": "simulator",
+                        "memory_type": "learning",
+                        "content": f"[Sim Run {run_number}] {learning}",
+                        "session_id": None,
+                        "tags": ["simulator", "strategy_learning"],
+                    }).execute()
+                except Exception:
+                    pass
+
+            sim_state["run_history"] = run_history
+            sim_state["all_learnings"] = all_learnings
+            sim_state["balance"] = balance
+            sim_state["balance_history"] = sim_state["balance_history"][-300:] + [balance]
+            sim_state["status"] = (
+                f"Run {run_number} done — {total_return_pct:+.2f}% | "
+                f"${balance:,.2f} | Goal: {balance/TARGET_BALANCE*100:.1f}%"
+            )
+            live.update(_render_sim(sim_state))
+
+            # Check goal
+            if balance >= TARGET_BALANCE:
+                sim_state["status"] = "[bold green]🎯 $1M GOAL REACHED![/bold green]"
+                live.update(_render_sim(sim_state))
+                break
+
+            # Adapt strategy for next run
+            if run_idx < num_runs - 1:
+                current_config = adapt_strategy(current_config, learnings, run_history)
+                sim_state["strategy_config"] = current_config
+                sim_state["status"] = f"Adapting strategy for run {run_number + 1}..."
+                live.update(_render_sim(sim_state))
+                time.sleep(1.5)  # Brief pause so user can read learnings
+
+        # Final summary
+        sim_state["status"] = f"[bold green]Simulation complete — {num_runs} runs[/bold green]"
+        live.update(_render_sim(sim_state))
+        time.sleep(3)
+
+    # Print summary outside Live context
+    console.print("\n[bold cyan]═══ Simulation Summary ═══[/bold cyan]")
+    best = max(run_history, key=lambda r: r.get("total_return_pct", 0)) if run_history else {}
+    console.print(f"  Best run: {best.get('total_return_pct', 0):+.2f}% | "
+                  f"${best.get('final_balance', 0):,.2f}")
+    console.print(f"  Final balance after {num_runs} runs: ${balance:,.2f}")
+    console.print(f"  Goal progress: {balance/TARGET_BALANCE*100:.2f}% of $1M")
+    console.print(f"\n  [dim]All {num_runs} run IDs stored in rht_backtest_runs[/dim]")
+
+    if all_learnings:
+        console.print("\n[bold cyan]═══ Key Learnings ═══[/bold cyan]")
+        for run_n_l, learning in all_learnings[-10:]:
+            console.print(f"  [cyan][Run {run_n_l}][/cyan] {learning}")
+
+    return run_history
+
+
+# ─── CLI ──────────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Multi-run adaptive simulator — learns across runs, targets $1M",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  uv run python -m backtest.simulator
+  uv run python -m backtest.simulator --runs 5 --speed 30
+  uv run python -m backtest.simulator --speed 1   # 1 day/sec, very visual
+  uv run python -m backtest.simulator --speed 0   # as fast as possible
+  uv run python -m backtest.simulator --seed --start 2020-01-01 --end 2022-12-31
+
+Speed guide:
+  --speed 1    very slow (1 trading day per second) — watch every decision
+  --speed 10   moderate — good balance of visibility and pace
+  --speed 30   fast — each year takes ~8 seconds
+  --speed 0    unlimited — completes in ~20-40s per run
+        """,
+    )
+    parser.add_argument("--runs", type=int, default=3, help="Number of simulation runs (default 3)")
+    parser.add_argument("--speed", type=float, default=20.0,
+                        help="Days per second (default 20, 0=unlimited)")
+    parser.add_argument("--balance", type=float, default=5000.0, help="Starting balance per run")
+    parser.add_argument("--tickers", nargs="+", default=TICKERS)
+    parser.add_argument("--start", default="2021-01-01", help="Start date YYYY-MM-DD")
+    parser.add_argument("--end", default="2023-12-31", help="End date YYYY-MM-DD")
+    parser.add_argument("--seed", action="store_true", help="Seed historical data first")
+    parser.add_argument("--overwrite", action="store_true", help="Overwrite existing seed data")
+    args = parser.parse_args()
+
+    start = date.fromisoformat(args.start)
+    end = date.fromisoformat(args.end)
+
+    if args.seed:
+        console.print(f"\n[bold cyan]Seeding historical data[/bold cyan]  {args.start} → {args.end}")
+        from backtest.seeder import seed_historical
+        from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn, TimeRemainingColumn
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(), TaskProgressColumn(), TimeRemainingColumn(),
+            console=console,
+        ) as prog:
+            task_map = {t: prog.add_task(f"[cyan]{t}", total=None) for t in args.tickers}
+
+            def seed_cb(ticker, done, total):
+                prog.update(task_map[ticker], completed=done, total=total)
+
+            seed_historical(
+                tickers=args.tickers, start=start, end=end,
+                overwrite=args.overwrite, progress_callback=seed_cb,
+            )
+        console.print("[green]Seeding complete.[/green]\n")
+
+    run_simulator(
+        num_runs=args.runs,
+        speed=args.speed,
+        starting_balance=args.balance,
+        tickers=args.tickers,
+        start_date=start,
+        end_date=end,
+    )
