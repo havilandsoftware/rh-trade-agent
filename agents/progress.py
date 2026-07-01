@@ -98,19 +98,20 @@ class Progress(AgentBase):
             elif trade["action"] == "SELL":
                 queue = buy_queues.get(ticker, deque())
                 remaining_sell = shares
+                sell_pnl = 0.0
                 while remaining_sell > 0 and queue:
                     buy = queue[0]
                     matched = min(buy["shares"], remaining_sell)
-                    pnl = (price - buy["price"]) * matched
-                    total_pnl += pnl
-                    if pnl >= 0:
-                        win_count += 1
-                    else:
-                        loss_count += 1
+                    sell_pnl += (price - buy["price"]) * matched
                     buy["shares"] -= matched
                     remaining_sell -= matched
                     if buy["shares"] <= 0:
                         queue.popleft()
+                total_pnl += sell_pnl
+                if sell_pnl >= 0:
+                    win_count += 1
+                else:
+                    loss_count += 1
 
         return total_pnl, win_count, loss_count
 

@@ -165,13 +165,13 @@ class TestBacktestComparison:
         client.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(data=[{
             "total_return_pct": 8.0, "win_rate_pct": 55.0, "max_drawdown_pct": 3.0,
             "sharpe_ratio": None, "total_trades": 2, "approved_trades": 2, "blocked_trades": 0,
-            "strategy_config": {"buy_momentum_threshold": 0.55}
+            "strategy_config": {"min_buy_conviction": 0.55}
         }])
 
         cmp = BacktestComparison(client)
         variants = [
-            {"_label": "v1", "buy_momentum_threshold": 0.55},
-            {"_label": "v2", "buy_momentum_threshold": 0.65},
+            {"_label": "v1", "min_buy_conviction": 0.55},
+            {"_label": "v2", "min_buy_conviction": 0.65},
         ]
 
         with patch.object(cmp.engine, "run", return_value="mock-run-id"):
@@ -207,20 +207,20 @@ class TestBacktestComparison:
                 "total_return_pct": 18.0,
                 "blocked_trades": 1,
                 "total_trades": 10,
-                "strategy_config": {"buy_momentum_threshold": 0.52},
+                "strategy_config": {"min_buy_conviction": 0.35},
             },
             {
                 "label": "conservative",
                 "total_return_pct": 5.0,
                 "blocked_trades": 8,
                 "total_trades": 10,
-                "strategy_config": {"buy_momentum_threshold": 0.65},
+                "strategy_config": {"min_buy_conviction": 0.65},
             },
         ]
         variants = [
-            {"_label": "aggressive", "buy_momentum_threshold": 0.52},
-            {"_label": "conservative", "buy_momentum_threshold": 0.65},
+            {"_label": "aggressive", "min_buy_conviction": 0.35},
+            {"_label": "conservative", "min_buy_conviction": 0.65},
         ]
         learnings = cmp._extract_learnings(run_stats, variants)
         assert len(learnings) > 0
-        assert any("buy_momentum_threshold" in l for l in learnings)
+        assert any("min_buy_conviction" in l for l in learnings)

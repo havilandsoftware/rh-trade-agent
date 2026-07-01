@@ -47,7 +47,7 @@ def _should_approve(risk_label: str, min_label: str) -> bool:
 
 class Arbitrator(AgentBase):
     def run(self, session_id: str) -> dict:
-        session = self._get_session(session_id)
+        session = self.get_session(session_id)
         pending_trades = self._get_pending_trades(session_id)
 
         drawdown_blocked = _check_drawdown_limit(

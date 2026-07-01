@@ -12,7 +12,7 @@ MACRO_TICKERS = ["SPY", "QQQ", "^VIX"]
 
 class InfoGathering(AgentBase):
     def run(self, session_id: str) -> list[str]:
-        active_tickers = self._get_active_tickers(session_id)
+        active_tickers = self.get_active_tickers(session_id)
         if not active_tickers:
             print("[info_gathering] No active tickers on watchlist. Fetching macro only.")
 
@@ -54,16 +54,6 @@ class InfoGathering(AgentBase):
                 written.append(ticker)
 
         return written
-
-    def _get_active_tickers(self, session_id: str) -> list[str]:
-        result = (
-            self.client.table("rht_watchlist")
-            .select("ticker")
-            .eq("session_id", session_id)
-            .is_("removed_at", "null")
-            .execute()
-        )
-        return [row["ticker"] for row in (result.data or [])]
 
     def _fetch_price(self, ticker: str) -> dict:
         t = yf.Ticker(ticker)
