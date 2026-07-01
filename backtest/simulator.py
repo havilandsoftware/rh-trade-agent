@@ -33,10 +33,22 @@ console = Console()
 
 TARGET_BALANCE = 1_000_000.0
 TICKERS = [
-    "AAPL", "NVDA", "MSFT", "TSLA", "SPY",
-    "AMZN", "GOOGL", "META", "BRK-B", "JPM",
-    "V", "UNH", "XOM", "JNJ", "WMT",
-    "AMD", "NFLX", "PYPL", "DIS", "BA",
+    # Mega-cap tech
+    "AAPL", "NVDA", "MSFT", "TSLA", "AMZN", "GOOGL", "META",
+    # Semiconductors & hardware
+    "AMD", "INTC", "AVGO", "QCOM", "MU",
+    # Financials
+    "JPM", "BRK-B", "V", "GS", "BAC", "MS",
+    # Healthcare / biotech
+    "UNH", "JNJ", "LLY", "ABBV", "PFE",
+    # Energy & industrials
+    "XOM", "CVX", "BA", "HON", "CAT",
+    # Consumer & retail
+    "WMT", "COST", "HD", "NKE", "DIS",
+    # Communications & streaming
+    "NFLX", "T", "CMCSA",
+    # Broad market
+    "SPY", "QQQ",
 ]
 
 # Russell 1000 — top ~1000 US stocks by market cap (as of 2024) — used with --sp500 flag
@@ -238,84 +250,233 @@ def extract_learnings(client, run_id: str, run_stats: dict, prev_stats: dict | N
     return learnings
 
 
+def _curve_distance(hist_a: list[float], hist_b: list[float]) -> float:
+    """
+    DTW-lite: normalised L2 distance between two equity curves resampled to 100 points.
+    Returns 0 for identical shapes, higher for more divergent trajectories.
+    """
+    import numpy as np
+
+    def _resample(h, n=100):
+        if len(h) < 2:
+            return [0.0] * n
+        h = np.array(h, dtype=float)
+        # Normalise to [0,1] so scale differences don't dominate
+        rng = h.max() - h.min()
+        if rng > 0:
+            h = (h - h.min()) / rng
+        idxs = np.linspace(0, len(h) - 1, n)
+        return np.interp(idxs, np.arange(len(h)), h)
+
+    a = _resample(hist_a)
+    b = _resample(hist_b)
+    return float(np.mean(np.abs(np.array(a) - np.array(b))))
+
+
+def compare_run_shapes(run_history: list[dict]) -> dict:
+    """
+    Compute pairwise shape distances between all run equity curves.
+    Returns {mean_distance, min_distance, max_distance, most_similar_pair, most_divergent_pair}.
+    A mean_distance < 0.05 means the runs are nearly identical — signal to explore harder.
+    """
+    import numpy as np
+    histories = [r.get("balance_history", []) for r in run_history if r.get("balance_history")]
+    if len(histories) < 2:
+        return {"mean_distance": 0.0, "min_distance": 0.0, "max_distance": 0.0}
+
+    distances = []
+    pairs = []
+    for i in range(len(histories)):
+        for j in range(i + 1, len(histories)):
+            d = _curve_distance(histories[i], histories[j])
+            distances.append(d)
+            pairs.append((i, j, d))
+
+    distances = np.array(distances)
+    most_similar = min(pairs, key=lambda p: p[2])
+    most_divergent = max(pairs, key=lambda p: p[2])
+    return {
+        "mean_distance": round(float(distances.mean()), 4),
+        "min_distance": round(float(distances.min()), 4),
+        "max_distance": round(float(distances.max()), 4),
+        "most_similar_pair": (most_similar[0], most_similar[1]),
+        "most_divergent_pair": (most_divergent[0], most_divergent[1]),
+        "n_runs": len(histories),
+    }
+
+
 def adapt_strategy(current: dict, learnings: list[str], run_history: list[dict]) -> dict:
     """
-    Produce the next run's strategy config by nudging parameters based on learnings.
-    Uses simple hill-climbing: if last run improved, continue in same direction;
-    if it degraded, revert halfway toward the best historical config.
+    Adaptive strategy evolution with exploration budget.
+
+    Algorithm (in priority order):
+    1. ESCAPE: if last N runs are converging (small shape distance), inject large random
+       perturbation across all params — escape local optimum
+    2. REVERT + EXPLORE: if last run degraded vs best-ever, revert toward best but add
+       controlled noise so we don't re-trace the same path
+    3. EXPLOIT: if improving, apply learning nudges AND continue gradient in same direction
+       with momentum, plus small exploration noise on non-critical params
+
+    Step sizes are proportional to the param range (10–30% of range), not fixed tiny nudges.
     """
+    import random
+    import numpy as np
+
+    rng = random.Random()  # unseeded — intentionally different each call
+
     next_config = dict(current)
 
-    def _apply_learning_nudges(cfg: dict, learnings: list[str]) -> dict:
-        """Apply learning signals to config. Mutates and returns cfg."""
+    def _range_frac(key: str, frac: float) -> float:
+        lo, hi = PARAM_BOUNDS[key]
+        return (hi - lo) * frac
+
+    def _clamp(key: str, val):
+        lo, hi = PARAM_BOUNDS[key]
+        if isinstance(val, float):
+            return round(max(lo, min(hi, val)), 3)
+        return max(int(lo), min(int(hi), int(val)))
+
+    def _apply_learning_nudges(cfg: dict, learnings: list[str], scale: float = 1.0) -> dict:
         for learning in learnings:
             if "win rate" in learning and "below 45%" in learning:
-                cfg["min_buy_conviction"] = min(
-                    PARAM_BOUNDS["min_buy_conviction"][1],
-                    cfg.get("min_buy_conviction", 0.3) + 0.04,
+                cfg["min_buy_conviction"] = _clamp(
+                    "min_buy_conviction",
+                    cfg.get("min_buy_conviction", 0.3) + _range_frac("min_buy_conviction", 0.15 * scale),
                 )
             if "High drawdown" in learning:
-                cfg["risk_min_sharpe"] = min(
-                    PARAM_BOUNDS["risk_min_sharpe"][1],
-                    cfg.get("risk_min_sharpe", 0.5) + 0.08,
+                cfg["risk_min_sharpe"] = _clamp(
+                    "risk_min_sharpe",
+                    cfg.get("risk_min_sharpe", 0.5) + _range_frac("risk_min_sharpe", 0.15 * scale),
+                )
+                cfg["risk_max_per_trade_pct"] = _clamp(
+                    "risk_max_per_trade_pct",
+                    cfg.get("risk_max_per_trade_pct", 5.0) - _range_frac("risk_max_per_trade_pct", 0.1 * scale),
                 )
             if "room to increase position size" in learning:
-                cfg["risk_max_per_trade_pct"] = min(
-                    PARAM_BOUNDS["risk_max_per_trade_pct"][1],
-                    cfg.get("risk_max_per_trade_pct", 5.0) + 0.5,
+                cfg["risk_max_per_trade_pct"] = _clamp(
+                    "risk_max_per_trade_pct",
+                    cfg.get("risk_max_per_trade_pct", 5.0) + _range_frac("risk_max_per_trade_pct", 0.12 * scale),
                 )
-            if "too conservative" in learning:
-                cfg["risk_min_sharpe"] = max(
-                    PARAM_BOUNDS["risk_min_sharpe"][0],
-                    cfg.get("risk_min_sharpe", 0.5) - 0.05,
+            if "too conservative" in learning or "Block rate" in learning:
+                cfg["risk_min_sharpe"] = _clamp(
+                    "risk_min_sharpe",
+                    cfg.get("risk_min_sharpe", 0.5) - _range_frac("risk_min_sharpe", 0.12 * scale),
+                )
+                cfg["min_buy_conviction"] = _clamp(
+                    "min_buy_conviction",
+                    cfg.get("min_buy_conviction", 0.3) - _range_frac("min_buy_conviction", 0.08 * scale),
                 )
             if "holding positions longer" in learning:
-                # Gradually increase minimum hold gate toward LT threshold (365 days)
                 current_hold = cfg.get("min_hold_days", 0)
-                if current_hold < 365:
-                    # Step: 0→30→90→180→270→365
-                    steps = [0, 30, 90, 180, 270, 365]
-                    next_step = next((s for s in steps if s > current_hold), 365)
-                    cfg["min_hold_days"] = next_step
-            if "Good tax efficiency" in learning:
-                # LT gains are working — keep hold gate where it is
-                pass
+                steps = [0, 30, 90, 180, 270, 365]
+                next_step = next((s for s in steps if s > current_hold), 365)
+                cfg["min_hold_days"] = _clamp("min_hold_days", next_step)
+            if "Return improved" in learning:
+                # Amplify: push conviction lower to let more signals through
+                cfg["min_buy_conviction"] = _clamp(
+                    "min_buy_conviction",
+                    cfg.get("min_buy_conviction", 0.3) - _range_frac("min_buy_conviction", 0.05 * scale),
+                )
+            if "win rate" in learning and "strong" in learning:
+                # High win rate — we can afford bigger position sizing
+                cfg["risk_max_per_trade_pct"] = _clamp(
+                    "risk_max_per_trade_pct",
+                    cfg.get("risk_max_per_trade_pct", 5.0) + _range_frac("risk_max_per_trade_pct", 0.08 * scale),
+                )
         return cfg
 
-    if len(run_history) < 2:
-        # First adaptation — apply learning nudges and return
+    def _add_noise(cfg: dict, noise_frac: float) -> dict:
+        """Add Gaussian noise (fraction of param range) to all params."""
+        for key, (lo, hi) in PARAM_BOUNDS.items():
+            val = cfg.get(key, BASE_STRATEGY.get(key, lo))
+            sigma = (hi - lo) * noise_frac
+            if isinstance(val, float):
+                cfg[key] = _clamp(key, val + rng.gauss(0, sigma))
+            else:
+                cfg[key] = _clamp(key, int(val + rng.gauss(0, sigma)))
+        return cfg
+
+    def _random_restart(cfg: dict, anchor_frac: float = 0.3) -> dict:
+        """
+        Random restart: sample each param uniformly from its full range,
+        then pull anchor_frac back toward base to avoid extreme configs.
+        """
+        for key, (lo, hi) in PARAM_BOUNDS.items():
+            base = BASE_STRATEGY.get(key, (lo + hi) / 2)
+            sample = rng.uniform(lo, hi)
+            blended = base + (1 - anchor_frac) * (sample - base)
+            if isinstance(base, float):
+                cfg[key] = _clamp(key, blended)
+            else:
+                cfg[key] = _clamp(key, int(blended))
+        return cfg
+
+    n = len(run_history)
+
+    if n == 0:
         return _apply_learning_nudges(next_config, learnings)
 
-    # Compare last two runs
-    last = run_history[-1]
-    prev = run_history[-2]
-    last_ret = last.get("total_return_pct", 0)
-    prev_ret = prev.get("total_return_pct", 0)
+    # ── Detect convergence: measure shape similarity of recent runs ─────────
+    recent_history = run_history[-4:] if n >= 4 else run_history
+    # Use balance_history stored per-run if available; else approximate from stats
+    shape_info = compare_run_shapes(recent_history)
+    mean_dist = shape_info.get("mean_distance", 1.0)
+    converging = (n >= 3) and (mean_dist < 0.06)  # curves too similar — stuck
 
-    if last_ret < prev_ret:
-        # Degraded — blend back toward best historical config
-        best = max(run_history, key=lambda r: r.get("total_return_pct", 0))
-        best_cfg = best.get("strategy_config", {})
+    # ── Best run ever ───────────────────────────────────────────────────────
+    best = max(run_history, key=lambda r: r.get("total_return_pct", 0))
+    best_ret = best.get("total_return_pct", 0)
+    best_cfg = best.get("strategy_config") or {}
+
+    last = run_history[-1]
+    last_ret = last.get("total_return_pct", 0)
+    prev_ret = run_history[-2].get("total_return_pct", 0) if n >= 2 else 0
+
+    # How many consecutive runs have been below the best?
+    consecutive_failures = 0
+    for r in reversed(run_history):
+        if r.get("total_return_pct", 0) < best_ret - 1.0:
+            consecutive_failures += 1
+        else:
+            break
+
+    # ── Decision tree ────────────────────────────────────────────────────────
+
+    if converging or consecutive_failures >= 3:
+        # ESCAPE: random restart with moderate anchor toward base
+        # The more consecutive failures, the wilder the restart
+        anchor = max(0.1, 0.5 - consecutive_failures * 0.1)
+        next_config = _random_restart(next_config, anchor_frac=anchor)
+        # Still apply learnings so we don't lose domain knowledge
+        _apply_learning_nudges(next_config, learnings, scale=0.5)
+
+    elif last_ret < prev_ret and last_ret < best_ret:
+        # REVERT toward best + noise so we explore around it
         for key in PARAM_BOUNDS:
             cur_val = current.get(key, BASE_STRATEGY.get(key, 0))
             best_val = best_cfg.get(key, cur_val)
-            # Move 40% toward best
             if isinstance(cur_val, float):
-                next_config[key] = round(cur_val + 0.4 * (best_val - cur_val), 3)
+                next_config[key] = round(cur_val + 0.55 * (best_val - cur_val), 3)
             else:
                 next_config[key] = best_val
+        _add_noise(next_config, noise_frac=0.08)
+        _apply_learning_nudges(next_config, learnings, scale=0.7)
+
     else:
-        # Improving — keep direction via learning nudges
-        _apply_learning_nudges(next_config, learnings)
+        # EXPLOIT: apply learning nudges with momentum
+        # Momentum: if we improved last step, nudge harder in same direction
+        momentum = 1.0 + max(0.0, (last_ret - prev_ret) / 5.0)  # up to 2x scale
+        _apply_learning_nudges(next_config, learnings, scale=min(2.0, momentum))
+        # Small exploration noise on secondary params (don't destabilize what's working)
+        for key in ["min_buy_conviction", "risk_max_drawdown_pct"]:
+            if key in next_config:
+                val = next_config[key]
+                next_config[key] = _clamp(key, val + rng.gauss(0, _range_frac(key, 0.04)))
 
     # Clamp all to bounds
     for key, (lo, hi) in PARAM_BOUNDS.items():
         if key in next_config:
-            val = next_config[key]
-            if isinstance(val, float):
-                next_config[key] = round(max(lo, min(hi, val)), 3)
-            else:
-                next_config[key] = max(int(lo), min(int(hi), int(val)))
+            next_config[key] = _clamp(key, next_config[key])
 
     return next_config
 
@@ -896,6 +1057,8 @@ def run_simulator(
             run_record = client.table("rht_backtest_runs").select("*").eq("id", run_id).limit(1).execute()
             run_data = run_record.data[0] if run_record.data else {}
             run_data["strategy_config"] = current_config
+            # Attach the balance history so shape-distance comparison can use it
+            run_data["balance_history"] = sim_state.get("balance_history", [])
             run_history.append(run_data)
 
             # Extract learnings
@@ -954,6 +1117,7 @@ def run_simulator(
         time.sleep(3)
 
     # Print summary outside Live context
+    session_runs = [r for r in run_history if r.get("balance_history")]
     console.print("\n[bold cyan]═══ Simulation Summary ═══[/bold cyan]")
     best = max(run_history, key=lambda r: r.get("total_return_pct", 0)) if run_history else {}
     console.print(f"  Best run: {best.get('total_return_pct', 0):+.2f}% | "
@@ -962,10 +1126,44 @@ def run_simulator(
     console.print(f"  Goal progress: {balance/TARGET_BALANCE*100:.2f}% of $1M")
     console.print(f"\n  [dim]All {num_runs} run IDs stored in rht_backtest_runs[/dim]")
 
+    # ── Post-run shape comparison ──────────────────────────────────────────
+    if len(session_runs) >= 2:
+        shape = compare_run_shapes(session_runs)
+        console.print("\n[bold cyan]═══ Equity Curve Shape Analysis ═══[/bold cyan]")
+        mean_d = shape["mean_distance"]
+        if mean_d < 0.04:
+            diagnosis = "[red]STUCK[/red] — curves nearly identical, strategy not exploring"
+        elif mean_d < 0.10:
+            diagnosis = "[yellow]LOW VARIANCE[/yellow] — minor shape differences, needs more exploration"
+        elif mean_d < 0.20:
+            diagnosis = "[green]HEALTHY[/green] — meaningful shape variation between runs"
+        else:
+            diagnosis = "[bold green]HIGH VARIANCE[/bold green] — strong exploration, diverse strategies"
+        console.print(f"  Mean pairwise curve distance: [bold]{mean_d:.4f}[/bold]  {diagnosis}")
+        console.print(f"  Min distance (most similar pair): {shape['min_distance']:.4f}")
+        console.print(f"  Max distance (most divergent pair): {shape['max_distance']:.4f}")
+
+        # Identify which params changed the most across runs
+        if len(session_runs) >= 2:
+            import numpy as np
+            param_variance = {}
+            for key in PARAM_BOUNDS:
+                vals = [r.get("strategy_config", {}).get(key) for r in session_runs if r.get("strategy_config", {}).get(key) is not None]
+                if vals:
+                    param_variance[key] = round(float(np.std(vals)), 4)
+            sorted_params = sorted(param_variance.items(), key=lambda x: x[1], reverse=True)
+            console.print("\n  [dim]Parameter variance across runs (higher = more exploration):[/dim]")
+            for k, v in sorted_params:
+                bar = "█" * min(20, int(v * 100))
+                console.print(f"    {k:<30} σ={v:.4f}  {bar}")
+
+        push({"type": "shape_analysis", "shape": shape, "diagnosis": diagnosis.replace("[red]","").replace("[/red]","").replace("[yellow]","").replace("[/yellow]","").replace("[green]","").replace("[/green]","").replace("[bold green]","").replace("[bold]","").replace("[/bold]","")})
+
     if all_learnings:
         console.print("\n[bold cyan]═══ Key Learnings ═══[/bold cyan]")
-        for run_n_l, learning in all_learnings[-10:]:
-            console.print(f"  [cyan][Run {run_n_l}][/cyan] {learning}")
+        for entry in all_learnings[-10:]:
+            s, r, text = entry[0], entry[1], entry[2]
+            console.print(f"  [cyan][S{s}·R{r}][/cyan] {text}")
 
     return run_history
 

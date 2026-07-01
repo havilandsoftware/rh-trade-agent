@@ -131,7 +131,7 @@ def evaluate(
 
     # Build a partial bundle from math strategies, then augment with ML inference
     partial = _aggregate(ticker, verdicts)
-    ml_verdict = _ml_inference_strategy(partial)
+    ml_verdict = _ml_inference_strategy(partial, latest_snapshot)
     if ml_verdict is not None:
         verdicts.append(ml_verdict)
         return _aggregate(ticker, verdicts)
@@ -440,7 +440,7 @@ def _aggregate(ticker: str, verdicts: list[StrategyVerdict]) -> MultiStrategyBun
     )
 
 
-def _ml_inference_strategy(partial_bundle: MultiStrategyBundle) -> StrategyVerdict | None:
+def _ml_inference_strategy(partial_bundle: MultiStrategyBundle, snapshot: "MarketSnapshot | None" = None) -> StrategyVerdict | None:
     """
     Optional 5th strategy: runs the trained gradient boosting model on the
     partial bundle produced by the 4 math strategies. Returns None when no
@@ -448,7 +448,7 @@ def _ml_inference_strategy(partial_bundle: MultiStrategyBundle) -> StrategyVerdi
     """
     try:
         from .inference import predict
-        result = predict(partial_bundle)
+        result = predict(partial_bundle, snapshot=snapshot)
         if result is None:
             return None
         action: Action = result["action"]
