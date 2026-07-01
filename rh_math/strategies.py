@@ -123,7 +123,14 @@ def evaluate(
                     signals={"error": str(exc)},
                 ))
 
-    return _aggregate(ticker, verdicts)
+    # Build a partial bundle from math strategies, then augment with ML inference
+    partial = _aggregate(ticker, verdicts)
+    ml_verdict = _ml_inference_strategy(partial)
+    if ml_verdict is not None:
+        verdicts.append(ml_verdict)
+        return _aggregate(ticker, verdicts)
+
+    return partial
 
 
 # ------------------------------------------------------------------ #
@@ -381,6 +388,39 @@ def _aggregate(ticker: str, verdicts: list[StrategyVerdict]) -> MultiStrategyBun
         dominant_strategy=dominant.strategy,
         watchlist_score=round(watchlist_score, 4),
     )
+
+
+def _ml_inference_strategy(partial_bundle: MultiStrategyBundle) -> StrategyVerdict | None:
+    """
+    Optional 5th strategy: runs the trained gradient boosting model on the
+    partial bundle produced by the 4 math strategies. Returns None when no
+    trained model exists (graceful degradation — behaviour identical to before).
+    """
+    try:
+        from .inference import predict
+        result = predict(partial_bundle)
+        if result is None:
+            return None
+        action: Action = result["action"]
+        conviction = result["conviction"]
+        label = result["label"]
+        return StrategyVerdict(
+            strategy="ml_inference",
+            action=action,
+            conviction=float(np.clip(conviction, 0.1, 1.0)),
+            rationale=(
+                f"ML model: {label} (p_up={result['prob_up']:.2f}, "
+                f"p_down={result['prob_down']:.2f}, p_neutral={result['prob_neutral']:.2f})"
+            ),
+            signals={
+                "label": label,
+                "prob_up": result["prob_up"],
+                "prob_down": result["prob_down"],
+                "prob_neutral": result["prob_neutral"],
+            },
+        )
+    except Exception:
+        return None
 
 
 def _empty_bundle(ticker: str) -> MultiStrategyBundle:
