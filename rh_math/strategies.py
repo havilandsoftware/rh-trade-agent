@@ -123,9 +123,15 @@ def evaluate(
                     signals={"error": str(exc)},
                 ))
 
+    # Sentiment strategy uses snapshot.sentiment — runs without price-history minimum
+    latest_snapshot = snapshots[-1] if snapshots else None
+    sentiment_verdict = _sentiment_strategy(latest_snapshot, config)
+    if sentiment_verdict is not None:
+        verdicts.append(sentiment_verdict)
+
     # Build a partial bundle from math strategies, then augment with ML inference
     partial = _aggregate(ticker, verdicts)
-    ml_verdict = _ml_inference_strategy(partial)
+    ml_verdict = _ml_inference_strategy(partial, latest_snapshot)
     if ml_verdict is not None:
         verdicts.append(ml_verdict)
         return _aggregate(ticker, verdicts)
@@ -222,13 +228,27 @@ def _calculus_strategy(
             signals={"momentum": mom, "acceleration": acc, "inflection_detected": True},
         )
 
+    # Gate on minimum momentum magnitude — ignore noise below threshold
+    if abs(mom) < cfg.momentum_min:
+        return StrategyVerdict(
+            strategy="calculus",
+            action="HOLD",
+            conviction=0.1,
+            rationale=f"Momentum below minimum threshold ({abs(mom):.4f} < {cfg.momentum_min:.4f}).",
+            signals={"momentum": mom, "acceleration": acc, "inflection_detected": False},
+        )
+
     if mom > 0 and acc > 0:
         action: Action = "BUY"
-        conviction = float(np.clip(mom / price_scale * cfg.momentum_conviction_scale, 0.2, 1.0))
+        base_conv = mom / price_scale * cfg.momentum_conviction_scale
+        acc_boost = abs(acc) / price_scale * cfg.acceleration_weight
+        conviction = float(np.clip(base_conv + acc_boost, 0.2, 1.0))
         rationale = f"Positive momentum ({mom:+.3f}) accelerating ({acc:+.3f})."
     elif mom < 0 and acc < 0:
         action = "SELL"
-        conviction = float(np.clip(abs(mom) / price_scale * cfg.momentum_conviction_scale, 0.2, 1.0))
+        base_conv = abs(mom) / price_scale * cfg.momentum_conviction_scale
+        acc_boost = abs(acc) / price_scale * cfg.acceleration_weight
+        conviction = float(np.clip(base_conv + acc_boost, 0.2, 1.0))
         rationale = f"Negative momentum ({mom:+.3f}) accelerating downward ({acc:+.3f})."
     elif mom > 0:
         action = "BUY"
@@ -347,6 +367,50 @@ def _linear_algebra_strategy(
     )
 
 
+def _sentiment_strategy(snapshot: "MarketSnapshot | None",
+                         config: StrategyConfig = DEFAULT_CONFIG) -> "StrategyVerdict | None":
+    """
+    News sentiment signal via VADER scores stored in MarketSnapshot.sentiment.
+    Score is 0.0–1.0 (0.5 = neutral).  Only fires if score deviates meaningfully.
+    Thresholds are configurable via config.sentiment.
+    """
+    if snapshot is None:
+        return None
+
+    sent = snapshot.sentiment
+    if not sent:
+        return None
+
+    scores = [v for v in [sent.get("reddit_score"), sent.get("x_score")] if v is not None]
+    if not scores:
+        return None
+
+    score = sum(scores) / len(scores)
+    cfg = config.sentiment
+    buy_floor = cfg.buy_floor
+    sell_ceil = cfg.sell_ceiling
+
+    if score > buy_floor:
+        conviction = float(np.clip((score - buy_floor) / (1.0 - buy_floor), 0.1, 0.6))
+        return StrategyVerdict(
+            strategy="sentiment",
+            action="BUY",
+            conviction=conviction,
+            rationale=f"Positive news sentiment: score={score:.3f} (floor={buy_floor:.2f}).",
+            signals={"sentiment_score": score},
+        )
+    elif score < sell_ceil:
+        conviction = float(np.clip((sell_ceil - score) / sell_ceil, 0.1, 0.6))
+        return StrategyVerdict(
+            strategy="sentiment",
+            action="SELL",
+            conviction=conviction,
+            rationale=f"Negative news sentiment: score={score:.3f} (ceiling={sell_ceil:.2f}).",
+            signals={"sentiment_score": score},
+        )
+    return None
+
+
 # ------------------------------------------------------------------ #
 # Aggregation
 # ------------------------------------------------------------------ #
@@ -390,7 +454,7 @@ def _aggregate(ticker: str, verdicts: list[StrategyVerdict]) -> MultiStrategyBun
     )
 
 
-def _ml_inference_strategy(partial_bundle: MultiStrategyBundle) -> StrategyVerdict | None:
+def _ml_inference_strategy(partial_bundle: MultiStrategyBundle, snapshot: "MarketSnapshot | None" = None) -> StrategyVerdict | None:
     """
     Optional 5th strategy: runs the trained gradient boosting model on the
     partial bundle produced by the 4 math strategies. Returns None when no
@@ -398,7 +462,7 @@ def _ml_inference_strategy(partial_bundle: MultiStrategyBundle) -> StrategyVerdi
     """
     try:
         from .inference import predict
-        result = predict(partial_bundle)
+        result = predict(partial_bundle, snapshot=snapshot)
         if result is None:
             return None
         action: Action = result["action"]

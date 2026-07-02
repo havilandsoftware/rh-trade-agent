@@ -16,6 +16,7 @@ from supabase import create_client
 
 from rh_math.models import MarketSnapshot
 from rh_math.strategies import evaluate, MultiStrategyBundle
+from rh_math.config import config_from_dict
 from agents.arbitrator import _compute_risk_label, _should_approve
 
 
@@ -41,6 +42,68 @@ class BacktestEngine:
             load_dotenv()
             client = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
         self.client = client
+        # In-memory cache: {ticker: {date_str: row_dict}} populated by warm_cache()
+        self._ohlcv_cache: dict[str, dict[str, dict]] = {}
+        self._sentiment_cache: dict[str, dict[str, float]] = {}
+
+    def warm_cache(self, tickers: list[str], start: date, end: date):
+        """
+        Pre-load all OHLCV rows and sentiment scores for the full date range into memory.
+        Eliminates per-day DB queries during replay — a 20-ticker 3-year run goes from
+        ~15,000 DB calls down to ~20 (one bulk fetch per ticker).
+        """
+        from datetime import datetime, timezone
+        lookback_start = start - timedelta(days=90)  # buffer for 60-day lookback window
+
+        self._ohlcv_cache = {}
+        self._sentiment_cache = {}
+
+        for ticker in tickers:
+            # Bulk-fetch all OHLCV rows for the entire range
+            rows = []
+            page_size = 1000
+            offset = 0
+            while True:
+                result = (
+                    self.client.table("rht_historical_data")
+                    .select("date,open,close,volume,news,macro")
+                    .eq("ticker", ticker)
+                    .gte("date", lookback_start.isoformat())
+                    .lte("date", end.isoformat())
+                    .order("date")
+                    .limit(page_size)
+                    .offset(offset)
+                    .execute()
+                )
+                batch = result.data or []
+                rows.extend(batch)
+                if len(batch) < page_size:
+                    break
+                offset += page_size
+
+            self._ohlcv_cache[ticker] = {r["date"]: r for r in rows}
+
+            # Bulk-fetch sentiment
+            sent_rows = []
+            offset = 0
+            while True:
+                result = (
+                    self.client.table("rht_sentiment_cache")
+                    .select("date,score")
+                    .eq("ticker", ticker)
+                    .gte("date", lookback_start.isoformat())
+                    .lte("date", end.isoformat())
+                    .limit(page_size)
+                    .offset(offset)
+                    .execute()
+                )
+                batch = result.data or []
+                sent_rows.extend(batch)
+                if len(batch) < page_size:
+                    break
+                offset += page_size
+
+            self._sentiment_cache[ticker] = {r["date"]: float(r["score"]) for r in sent_rows}
 
     def run(
         self,
@@ -111,6 +174,9 @@ class BacktestEngine:
                     break
             peak_balance = max(peak_balance, marked_value)
 
+            # Write daily snapshot (time-series for equity curve + macro context)
+            self._write_daily_snapshot(run_id, today, balance, marked_value, positions, tickers)
+
             # Generate signals and trades for today
             all_snaps = {
                 t: self._build_snapshots(t, today, lookback_days=60)
@@ -122,7 +188,8 @@ class BacktestEngine:
                 if not snaps:
                     continue
 
-                bundle = evaluate(ticker, snaps, all_snaps)
+                strategy_cfg = config_from_dict(config)
+                bundle = evaluate(ticker, snaps, all_snaps, config=strategy_cfg)
                 if not bundle.verdicts:
                     continue
 
@@ -377,18 +444,27 @@ class BacktestEngine:
 
     def _build_snapshots(self, ticker: str, as_of: date, lookback_days: int = 60) -> list[MarketSnapshot]:
         """Build a single MarketSnapshot with price_history up to as_of."""
-        lookback_start = as_of - timedelta(days=lookback_days + 30)  # extra buffer for weekends
-        result = (
-            self.client.table("rht_historical_data")
-            .select("date,close,volume,news,macro")
-            .eq("ticker", ticker)
-            .gte("date", lookback_start.isoformat())
-            .lte("date", as_of.isoformat())
-            .order("date")
-            .limit(lookback_days)
-            .execute()
-        )
-        rows = result.data or []
+        # Serve from in-memory cache when available (warm_cache() must have been called)
+        if ticker in self._ohlcv_cache:
+            lookback_start = as_of - timedelta(days=lookback_days + 30)
+            cache = self._ohlcv_cache[ticker]
+            rows = [
+                cache[d] for d in sorted(cache)
+                if lookback_start.isoformat() <= d <= as_of.isoformat()
+            ][-lookback_days:]
+        else:
+            lookback_start = as_of - timedelta(days=lookback_days + 30)
+            result = (
+                self.client.table("rht_historical_data")
+                .select("date,close,volume,news,macro")
+                .eq("ticker", ticker)
+                .gte("date", lookback_start.isoformat())
+                .lte("date", as_of.isoformat())
+                .order("date")
+                .limit(lookback_days)
+                .execute()
+            )
+            rows = result.data or []
         if not rows:
             return []
 
@@ -398,11 +474,30 @@ class BacktestEngine:
         if isinstance(news, str):
             news = json.loads(news)
 
-        sentiment = None
-        if news:
+        # Try per-date sentiment — in-memory cache first, then DB
+        sentiment_score: float | None = None
+        if ticker in self._sentiment_cache:
+            sentiment_score = self._sentiment_cache[ticker].get(latest["date"])
+        else:
+            try:
+                sent_row = (
+                    self.client.table("rht_sentiment_cache")
+                    .select("score")
+                    .eq("ticker", ticker)
+                    .eq("date", latest["date"])
+                    .limit(1)
+                    .execute()
+                )
+                if sent_row.data:
+                    sentiment_score = float(sent_row.data[0]["score"])
+            except Exception:
+                pass
+
+        if sentiment_score is None and news:
             scores = [n.get("sentiment_score", 0.5) for n in news]
-            avg = sum(scores) / len(scores) if scores else 0.5
-            sentiment = {"reddit_score": avg, "x_score": avg}
+            sentiment_score = sum(scores) / len(scores) if scores else 0.5
+
+        sentiment = {"reddit_score": sentiment_score or 0.5, "x_score": sentiment_score or 0.5} if sentiment_score is not None else None
 
         from datetime import datetime, timezone
         return [MarketSnapshot(
@@ -415,7 +510,90 @@ class BacktestEngine:
             macro=latest.get("macro"),
         )]
 
+    def _write_daily_snapshot(
+        self,
+        run_id: str,
+        day: date,
+        cash: float,
+        portfolio_value: float,
+        positions: dict,
+        tickers: list[str],
+    ):
+        unrealised = portfolio_value - cash
+        open_pos = len(positions)
+
+        # Collect macro data (VIX, yield curve) from any available ticker
+        vix = yield_curve = None
+        macro_row = None
+        for t in tickers:
+            row = self._get_macro_row(t, day)
+            if row:
+                macro_row = row
+                break
+        if macro_row:
+            macro = macro_row if isinstance(macro_row, dict) else {}
+            vix = macro.get("vix")
+            yield_curve = macro.get("yield_curve")
+
+        # Mean VADER sentiment across held tickers
+        sentiment_avg = None
+        if positions:
+            scores = []
+            for t in positions:
+                try:
+                    row = (
+                        self.client.table("rht_sentiment_cache")
+                        .select("score")
+                        .eq("ticker", t)
+                        .eq("date", day.isoformat())
+                        .limit(1)
+                        .execute()
+                    )
+                    if row.data:
+                        scores.append(float(row.data[0]["score"]))
+                except Exception:
+                    pass
+            if scores:
+                sentiment_avg = round(sum(scores) / len(scores), 4)
+
+        try:
+            self.client.table("rht_run_daily_snapshots").upsert({
+                "run_id": run_id,
+                "date": day.isoformat(),
+                "portfolio_value": round(portfolio_value, 2),
+                "cash": round(cash, 2),
+                "unrealised_pnl": round(unrealised, 2),
+                "open_positions": open_pos,
+                "sentiment_avg": sentiment_avg,
+                "vix": vix,
+                "yield_curve": yield_curve,
+            }, on_conflict="run_id,date").execute()
+        except Exception:
+            pass
+
+    def _get_macro_row(self, ticker: str, day: date) -> dict | None:
+        try:
+            result = (
+                self.client.table("rht_historical_data")
+                .select("macro")
+                .eq("ticker", ticker)
+                .eq("date", day.isoformat())
+                .limit(1)
+                .execute()
+            )
+            if result.data:
+                macro = result.data[0].get("macro") or {}
+                if isinstance(macro, str):
+                    import json
+                    macro = json.loads(macro)
+                return macro
+        except Exception:
+            pass
+        return None
+
     def _get_historical_row(self, ticker: str, day: date) -> dict | None:
+        if ticker in self._ohlcv_cache:
+            return self._ohlcv_cache[ticker].get(day.isoformat())
         result = (
             self.client.table("rht_historical_data")
             .select("close,open,volume")

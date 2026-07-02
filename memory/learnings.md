@@ -299,3 +299,11 @@ Session reset. Previous session: old-uuid. New balance: $5,000.00.
 ## 2026-07-01 15:37 | system | session:new-uuid
 **tags:** [reset]
 Session reset. Previous session: old-uuid. New balance: $5,000.00.
+
+## 2026-07-01 18:15 | backtest_comparison | session:None
+**tags:** [backtest, strategy_learning]
+Comparison 'Test Comparison' complete. Winner: v2.
+
+## 2026-07-01 19:30 | backtest_comparison | session:None
+**tags:** [backtest, strategy_learning]
+Comparison 'Test Comparison' complete. Winner: v2.

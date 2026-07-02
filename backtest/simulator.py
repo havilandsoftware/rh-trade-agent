@@ -33,10 +33,22 @@ console = Console()
 
 TARGET_BALANCE = 1_000_000.0
 TICKERS = [
-    "AAPL", "NVDA", "MSFT", "TSLA", "SPY",
-    "AMZN", "GOOGL", "META", "BRK-B", "JPM",
-    "V", "UNH", "XOM", "JNJ", "WMT",
-    "AMD", "NFLX", "PYPL", "DIS", "BA",
+    # Mega-cap tech
+    "AAPL", "NVDA", "MSFT", "TSLA", "AMZN", "GOOGL", "META",
+    # Semiconductors & hardware
+    "AMD", "INTC", "AVGO", "QCOM", "MU",
+    # Financials
+    "JPM", "BRK-B", "V", "GS", "BAC", "MS",
+    # Healthcare / biotech
+    "UNH", "JNJ", "LLY", "ABBV", "PFE",
+    # Energy & industrials
+    "XOM", "CVX", "BA", "HON", "CAT",
+    # Consumer & retail
+    "WMT", "COST", "HD", "NKE", "DIS",
+    # Communications & streaming
+    "NFLX", "T", "CMCSA",
+    # Broad market
+    "SPY", "QQQ",
 ]
 
 # Russell 1000 — top ~1000 US stocks by market cap (as of 2024) — used with --sp500 flag
@@ -117,13 +129,40 @@ SP500_TICKERS = [
 ]
 
 # Param search space — simulator nudges these between runs based on learnings
+# Extended to cover more mathematical dimensions:
+#   z_score_*    — statistics strategy mean-reversion thresholds
+#   momentum_*   — calculus strategy trend sensitivity
+#   rsi_*        — indicator RSI overbought/oversold bounds
+#   bb_*         — Bollinger Band width and mean-reversion trigger
+#   sentiment_*  — VADER sentiment gating thresholds
+#   sector_*     — sector rotation strength weighting
+#   position_*   — portfolio construction rules
 PARAM_BOUNDS = {
-    "min_buy_conviction":    (0.2, 0.7),
-    "risk_min_sharpe":       (0.3, 1.2),
-    "risk_max_per_trade_pct": (3.0, 10.0),
-    "risk_max_drawdown_pct": (10.0, 35.0),
-    "min_sell_strategies":   (1, 3),
-    "min_hold_days":         (0, 400),   # 0 = no gate, 365 = force LT tax rate
+    # Risk / conviction gates
+    "min_buy_conviction":       (0.15, 0.75),
+    "risk_min_sharpe":          (0.2, 1.5),
+    "risk_max_per_trade_pct":   (2.0, 12.0),
+    "risk_max_drawdown_pct":    (8.0, 40.0),
+    "min_sell_strategies":      (1, 4),
+    "min_hold_days":            (0, 400),
+    # Mean-reversion (statistics strategy)
+    "z_score_buy_threshold":    (-3.0, -0.8),   # how oversold to trigger BUY
+    "z_score_sell_threshold":   (0.8, 3.0),     # how overbought to trigger SELL
+    # Momentum (calculus strategy)
+    "momentum_min":             (0.001, 0.02),   # minimum momentum magnitude to act
+    "acceleration_weight":      (0.5, 2.0),      # weight of 2nd derivative signal
+    # RSI bounds (indicators strategy)
+    "rsi_oversold":             (20.0, 40.0),    # default 30
+    "rsi_overbought":           (60.0, 80.0),    # default 70
+    # Bollinger Bands (indicators strategy)
+    "bb_entry_pct_b":           (0.05, 0.30),    # entry when %B < this (oversold)
+    "bb_exit_pct_b":            (0.70, 0.95),    # exit when %B > this (overbought)
+    # Sentiment gating
+    "sentiment_buy_floor":      (0.40, 0.65),    # min sentiment score to allow BUY
+    "sentiment_sell_ceiling":   (0.35, 0.60),    # max sentiment score to allow SELL
+    # Portfolio construction
+    "max_positions":            (5, 30),         # max concurrent holdings
+    "position_size_mode":       (0, 2),          # 0=fixed%, 1=Kelly, 2=vol-parity (int)
 }
 
 BASE_STRATEGY = {
@@ -135,6 +174,19 @@ BASE_STRATEGY = {
     "risk_max_per_trade_pct": 5.0,
     "risk_max_drawdown_pct": 20.0,
     "min_hold_days": 0,
+    # Extended defaults
+    "z_score_buy_threshold": -1.5,
+    "z_score_sell_threshold": 2.0,
+    "momentum_min": 0.005,
+    "acceleration_weight": 1.0,
+    "rsi_oversold": 30.0,
+    "rsi_overbought": 70.0,
+    "bb_entry_pct_b": 0.2,
+    "bb_exit_pct_b": 0.8,
+    "sentiment_buy_floor": 0.52,
+    "sentiment_sell_ceiling": 0.48,
+    "max_positions": 15,
+    "position_size_mode": 0,
 }
 
 
@@ -238,84 +290,233 @@ def extract_learnings(client, run_id: str, run_stats: dict, prev_stats: dict | N
     return learnings
 
 
+def _curve_distance(hist_a: list[float], hist_b: list[float]) -> float:
+    """
+    DTW-lite: normalised L2 distance between two equity curves resampled to 100 points.
+    Returns 0 for identical shapes, higher for more divergent trajectories.
+    """
+    import numpy as np
+
+    def _resample(h, n=100):
+        if len(h) < 2:
+            return [0.0] * n
+        h = np.array(h, dtype=float)
+        # Normalise to [0,1] so scale differences don't dominate
+        rng = h.max() - h.min()
+        if rng > 0:
+            h = (h - h.min()) / rng
+        idxs = np.linspace(0, len(h) - 1, n)
+        return np.interp(idxs, np.arange(len(h)), h)
+
+    a = _resample(hist_a)
+    b = _resample(hist_b)
+    return float(np.mean(np.abs(np.array(a) - np.array(b))))
+
+
+def compare_run_shapes(run_history: list[dict]) -> dict:
+    """
+    Compute pairwise shape distances between all run equity curves.
+    Returns {mean_distance, min_distance, max_distance, most_similar_pair, most_divergent_pair}.
+    A mean_distance < 0.05 means the runs are nearly identical — signal to explore harder.
+    """
+    import numpy as np
+    histories = [r.get("balance_history", []) for r in run_history if r.get("balance_history")]
+    if len(histories) < 2:
+        return {"mean_distance": 0.0, "min_distance": 0.0, "max_distance": 0.0}
+
+    distances = []
+    pairs = []
+    for i in range(len(histories)):
+        for j in range(i + 1, len(histories)):
+            d = _curve_distance(histories[i], histories[j])
+            distances.append(d)
+            pairs.append((i, j, d))
+
+    distances = np.array(distances)
+    most_similar = min(pairs, key=lambda p: p[2])
+    most_divergent = max(pairs, key=lambda p: p[2])
+    return {
+        "mean_distance": round(float(distances.mean()), 4),
+        "min_distance": round(float(distances.min()), 4),
+        "max_distance": round(float(distances.max()), 4),
+        "most_similar_pair": (most_similar[0], most_similar[1]),
+        "most_divergent_pair": (most_divergent[0], most_divergent[1]),
+        "n_runs": len(histories),
+    }
+
+
 def adapt_strategy(current: dict, learnings: list[str], run_history: list[dict]) -> dict:
     """
-    Produce the next run's strategy config by nudging parameters based on learnings.
-    Uses simple hill-climbing: if last run improved, continue in same direction;
-    if it degraded, revert halfway toward the best historical config.
+    Adaptive strategy evolution with exploration budget.
+
+    Algorithm (in priority order):
+    1. ESCAPE: if last N runs are converging (small shape distance), inject large random
+       perturbation across all params — escape local optimum
+    2. REVERT + EXPLORE: if last run degraded vs best-ever, revert toward best but add
+       controlled noise so we don't re-trace the same path
+    3. EXPLOIT: if improving, apply learning nudges AND continue gradient in same direction
+       with momentum, plus small exploration noise on non-critical params
+
+    Step sizes are proportional to the param range (10–30% of range), not fixed tiny nudges.
     """
+    import random
+    import numpy as np
+
+    rng = random.Random()  # unseeded — intentionally different each call
+
     next_config = dict(current)
 
-    def _apply_learning_nudges(cfg: dict, learnings: list[str]) -> dict:
-        """Apply learning signals to config. Mutates and returns cfg."""
+    def _range_frac(key: str, frac: float) -> float:
+        lo, hi = PARAM_BOUNDS[key]
+        return (hi - lo) * frac
+
+    def _clamp(key: str, val):
+        lo, hi = PARAM_BOUNDS[key]
+        if isinstance(val, float):
+            return round(max(lo, min(hi, val)), 3)
+        return max(int(lo), min(int(hi), int(val)))
+
+    def _apply_learning_nudges(cfg: dict, learnings: list[str], scale: float = 1.0) -> dict:
         for learning in learnings:
             if "win rate" in learning and "below 45%" in learning:
-                cfg["min_buy_conviction"] = min(
-                    PARAM_BOUNDS["min_buy_conviction"][1],
-                    cfg.get("min_buy_conviction", 0.3) + 0.04,
+                cfg["min_buy_conviction"] = _clamp(
+                    "min_buy_conviction",
+                    cfg.get("min_buy_conviction", 0.3) + _range_frac("min_buy_conviction", 0.15 * scale),
                 )
             if "High drawdown" in learning:
-                cfg["risk_min_sharpe"] = min(
-                    PARAM_BOUNDS["risk_min_sharpe"][1],
-                    cfg.get("risk_min_sharpe", 0.5) + 0.08,
+                cfg["risk_min_sharpe"] = _clamp(
+                    "risk_min_sharpe",
+                    cfg.get("risk_min_sharpe", 0.5) + _range_frac("risk_min_sharpe", 0.15 * scale),
+                )
+                cfg["risk_max_per_trade_pct"] = _clamp(
+                    "risk_max_per_trade_pct",
+                    cfg.get("risk_max_per_trade_pct", 5.0) - _range_frac("risk_max_per_trade_pct", 0.1 * scale),
                 )
             if "room to increase position size" in learning:
-                cfg["risk_max_per_trade_pct"] = min(
-                    PARAM_BOUNDS["risk_max_per_trade_pct"][1],
-                    cfg.get("risk_max_per_trade_pct", 5.0) + 0.5,
+                cfg["risk_max_per_trade_pct"] = _clamp(
+                    "risk_max_per_trade_pct",
+                    cfg.get("risk_max_per_trade_pct", 5.0) + _range_frac("risk_max_per_trade_pct", 0.12 * scale),
                 )
-            if "too conservative" in learning:
-                cfg["risk_min_sharpe"] = max(
-                    PARAM_BOUNDS["risk_min_sharpe"][0],
-                    cfg.get("risk_min_sharpe", 0.5) - 0.05,
+            if "too conservative" in learning or "Block rate" in learning:
+                cfg["risk_min_sharpe"] = _clamp(
+                    "risk_min_sharpe",
+                    cfg.get("risk_min_sharpe", 0.5) - _range_frac("risk_min_sharpe", 0.12 * scale),
+                )
+                cfg["min_buy_conviction"] = _clamp(
+                    "min_buy_conviction",
+                    cfg.get("min_buy_conviction", 0.3) - _range_frac("min_buy_conviction", 0.08 * scale),
                 )
             if "holding positions longer" in learning:
-                # Gradually increase minimum hold gate toward LT threshold (365 days)
                 current_hold = cfg.get("min_hold_days", 0)
-                if current_hold < 365:
-                    # Step: 0→30→90→180→270→365
-                    steps = [0, 30, 90, 180, 270, 365]
-                    next_step = next((s for s in steps if s > current_hold), 365)
-                    cfg["min_hold_days"] = next_step
-            if "Good tax efficiency" in learning:
-                # LT gains are working — keep hold gate where it is
-                pass
+                steps = [0, 30, 90, 180, 270, 365]
+                next_step = next((s for s in steps if s > current_hold), 365)
+                cfg["min_hold_days"] = _clamp("min_hold_days", next_step)
+            if "Return improved" in learning:
+                # Amplify: push conviction lower to let more signals through
+                cfg["min_buy_conviction"] = _clamp(
+                    "min_buy_conviction",
+                    cfg.get("min_buy_conviction", 0.3) - _range_frac("min_buy_conviction", 0.05 * scale),
+                )
+            if "win rate" in learning and "strong" in learning:
+                # High win rate — we can afford bigger position sizing
+                cfg["risk_max_per_trade_pct"] = _clamp(
+                    "risk_max_per_trade_pct",
+                    cfg.get("risk_max_per_trade_pct", 5.0) + _range_frac("risk_max_per_trade_pct", 0.08 * scale),
+                )
         return cfg
 
-    if len(run_history) < 2:
-        # First adaptation — apply learning nudges and return
+    def _add_noise(cfg: dict, noise_frac: float) -> dict:
+        """Add Gaussian noise (fraction of param range) to all params."""
+        for key, (lo, hi) in PARAM_BOUNDS.items():
+            val = cfg.get(key, BASE_STRATEGY.get(key, lo))
+            sigma = (hi - lo) * noise_frac
+            if isinstance(val, float):
+                cfg[key] = _clamp(key, val + rng.gauss(0, sigma))
+            else:
+                cfg[key] = _clamp(key, int(val + rng.gauss(0, sigma)))
+        return cfg
+
+    def _random_restart(cfg: dict, anchor_frac: float = 0.3) -> dict:
+        """
+        Random restart: sample each param uniformly from its full range,
+        then pull anchor_frac back toward base to avoid extreme configs.
+        """
+        for key, (lo, hi) in PARAM_BOUNDS.items():
+            base = BASE_STRATEGY.get(key, (lo + hi) / 2)
+            sample = rng.uniform(lo, hi)
+            blended = base + (1 - anchor_frac) * (sample - base)
+            if isinstance(base, float):
+                cfg[key] = _clamp(key, blended)
+            else:
+                cfg[key] = _clamp(key, int(blended))
+        return cfg
+
+    n = len(run_history)
+
+    if n == 0:
         return _apply_learning_nudges(next_config, learnings)
 
-    # Compare last two runs
-    last = run_history[-1]
-    prev = run_history[-2]
-    last_ret = last.get("total_return_pct", 0)
-    prev_ret = prev.get("total_return_pct", 0)
+    # ── Detect convergence: measure shape similarity of recent runs ─────────
+    recent_history = run_history[-4:] if n >= 4 else run_history
+    # Use balance_history stored per-run if available; else approximate from stats
+    shape_info = compare_run_shapes(recent_history)
+    mean_dist = shape_info.get("mean_distance", 1.0)
+    converging = (n >= 3) and (mean_dist < 0.06)  # curves too similar — stuck
 
-    if last_ret < prev_ret:
-        # Degraded — blend back toward best historical config
-        best = max(run_history, key=lambda r: r.get("total_return_pct", 0))
-        best_cfg = best.get("strategy_config", {})
+    # ── Best run ever ───────────────────────────────────────────────────────
+    best = max(run_history, key=lambda r: r.get("total_return_pct", 0))
+    best_ret = best.get("total_return_pct", 0)
+    best_cfg = best.get("strategy_config") or {}
+
+    last = run_history[-1]
+    last_ret = last.get("total_return_pct", 0)
+    prev_ret = run_history[-2].get("total_return_pct", 0) if n >= 2 else 0
+
+    # How many consecutive runs have been below the best?
+    consecutive_failures = 0
+    for r in reversed(run_history):
+        if r.get("total_return_pct", 0) < best_ret - 1.0:
+            consecutive_failures += 1
+        else:
+            break
+
+    # ── Decision tree ────────────────────────────────────────────────────────
+
+    if converging or consecutive_failures >= 3:
+        # ESCAPE: random restart with moderate anchor toward base
+        # The more consecutive failures, the wilder the restart
+        anchor = max(0.1, 0.5 - consecutive_failures * 0.1)
+        next_config = _random_restart(next_config, anchor_frac=anchor)
+        # Still apply learnings so we don't lose domain knowledge
+        _apply_learning_nudges(next_config, learnings, scale=0.5)
+
+    elif last_ret < prev_ret and last_ret < best_ret:
+        # REVERT toward best + noise so we explore around it
         for key in PARAM_BOUNDS:
             cur_val = current.get(key, BASE_STRATEGY.get(key, 0))
             best_val = best_cfg.get(key, cur_val)
-            # Move 40% toward best
             if isinstance(cur_val, float):
-                next_config[key] = round(cur_val + 0.4 * (best_val - cur_val), 3)
+                next_config[key] = round(cur_val + 0.55 * (best_val - cur_val), 3)
             else:
                 next_config[key] = best_val
+        _add_noise(next_config, noise_frac=0.08)
+        _apply_learning_nudges(next_config, learnings, scale=0.7)
+
     else:
-        # Improving — keep direction via learning nudges
-        _apply_learning_nudges(next_config, learnings)
+        # EXPLOIT: apply learning nudges with momentum
+        # Momentum: if we improved last step, nudge harder in same direction
+        momentum = 1.0 + max(0.0, (last_ret - prev_ret) / 5.0)  # up to 2x scale
+        _apply_learning_nudges(next_config, learnings, scale=min(2.0, momentum))
+        # Small exploration noise on secondary params (don't destabilize what's working)
+        for key in ["min_buy_conviction", "risk_max_drawdown_pct"]:
+            if key in next_config:
+                val = next_config[key]
+                next_config[key] = _clamp(key, val + rng.gauss(0, _range_frac(key, 0.04)))
 
     # Clamp all to bounds
     for key, (lo, hi) in PARAM_BOUNDS.items():
         if key in next_config:
-            val = next_config[key]
-            if isinstance(val, float):
-                next_config[key] = round(max(lo, min(hi, val)), 3)
-            else:
-                next_config[key] = max(int(lo), min(int(hi), int(val)))
+            next_config[key] = _clamp(key, next_config[key])
 
     return next_config
 
@@ -442,18 +643,113 @@ def _render_sim(sim_state: dict) -> Layout:
 
     layout["right"].update(Panel(hist_table, title="[bold]Run History[/bold]", border_style="dim"))
 
-    # Learnings feed
+    # Learnings feed (entries are 4-tuples: session, run, text, db_id)
     all_learnings = sim_state.get("all_learnings", [])
-    recent = all_learnings[-6:] if all_learnings else []
+    total_learnings = len(all_learnings)
+    recent = all_learnings[-8:] if all_learnings else []
+    current_session = sim_state.get("session_number", 1)
     learn_text = Text()
-    for i, (run_n_l, learning) in enumerate(reversed(recent)):
-        learn_text.append(f"[Run {run_n_l}] ", style="bold cyan")
-        learn_text.append(learning + "\n", style="dim")
+    for entry in reversed(recent):
+        s_num, r_num, learning_text, _db_id = entry[0], entry[1], entry[2], entry[3] if len(entry) > 3 else None
+        is_prior = s_num < current_session
+        label_style = "dim cyan" if is_prior else "bold cyan"
+        prefix = f"[S{s_num}·R{r_num}] " if is_prior else f"[Session {s_num} · Run {r_num}] "
+        learn_text.append(prefix, style=label_style)
+        learn_text.append(learning_text + "\n", style="dim")
     if not recent:
         learn_text.append("Learnings will appear after the first run completes.", style="dim")
-    layout["learnings"].update(Panel(learn_text, title="[bold]Learnings Feed[/bold]", border_style="dim"))
+    feed_title = f"[bold]Learnings Feed[/bold] [dim]({total_learnings} total)[/dim]"
+    layout["learnings"].update(Panel(learn_text, title=feed_title, border_style="dim"))
 
     return layout
+
+
+# ─── Persistent state helpers ─────────────────────────────────────────────────
+
+def _load_prior_state(client) -> dict:
+    """
+    Load all prior learnings and completed run records from the DB.
+    Returns:
+      {
+        "learnings":   [(run_number, text), ...],   oldest first
+        "run_history": [run_dict, ...],             last 20 runs
+        "last_config": dict | None                  strategy config of most recent run
+      }
+    """
+    # Learnings — stored as "[Session S · Run R] text"  (or legacy "[Sim Run N] text")
+    learnings: list[tuple[int, int, str]] = []  # (session, run, text)
+    try:
+        rows = (
+            client.table("rht_agent_memory")
+            .select("id,content,created_at")
+            .eq("agent_name", "simulator")
+            .eq("memory_type", "learning")
+            .order("created_at")
+            .limit(500)
+            .execute()
+        )
+        for row in (rows.data or []):
+            content = row.get("content", "")
+            row_id = row.get("id", "")
+            if content.startswith("[Session "):
+                try:
+                    # "[Session S · Run R] text"
+                    header = content.split("]")[0].replace("[Session ", "")
+                    parts = header.split(" · Run ")
+                    s_num = int(parts[0])
+                    r_num = int(parts[1]) if len(parts) > 1 else 0
+                    text = content.split("] ", 1)[1]
+                    learnings.append((s_num, r_num, text, row_id))
+                except (ValueError, IndexError):
+                    learnings.append((0, 0, content, row_id))
+            elif content.startswith("[Sim Run "):
+                # Legacy format
+                try:
+                    run_num = int(content.split("]")[0].replace("[Sim Run ", ""))
+                    text = content.split("] ", 1)[1]
+                    learnings.append((0, run_num, text, row_id))
+                except (ValueError, IndexError):
+                    learnings.append((0, 0, content, row_id))
+            else:
+                learnings.append((0, 0, content, row_id))
+    except Exception:
+        pass
+
+    # Recent run history (for hill-climbing context)
+    run_history: list[dict] = []
+    last_config: dict | None = None
+    try:
+        rows = (
+            client.table("rht_backtest_runs")
+            .select("*")
+            .eq("status", "complete")
+            .order("created_at", desc=True)
+            .limit(20)
+            .execute()
+        )
+        for row in reversed(rows.data or []):  # oldest first
+            run_history.append(row)
+        if run_history:
+            last_config = run_history[-1].get("strategy_config")
+    except Exception:
+        pass
+
+    # Current session number = max prior session + 1
+    prior_sessions = max((l[0] for l in learnings), default=0)
+    current_session = prior_sessions + 1
+
+    return {
+        "learnings": learnings,
+        "run_history": run_history,
+        "last_config": last_config,
+        "session_number": current_session,
+    }
+
+
+def clear_learnings(client):
+    """Delete all simulator learnings from rht_agent_memory."""
+    client.table("rht_agent_memory").delete().eq("agent_name", "simulator").eq("memory_type", "learning").execute()
+    console.print("[yellow]All prior simulator learnings cleared.[/yellow]")
 
 
 # ─── Main simulator loop ───────────────────────────────────────────────────────
@@ -488,15 +784,33 @@ def run_simulator(
     client = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
     engine = BacktestEngine(client)
 
-    current_config = {**DEFAULT_STRATEGY, **(strategy or {})}
-    run_history: list[dict] = []
-    all_learnings: list[tuple[int, str]] = []
-    balance = starting_balance
+    # ── Load prior learnings + config from DB ───────────────────────────────
+    prior = _load_prior_state(client)
+    current_config = {**DEFAULT_STRATEGY, **(prior["last_config"] or {}), **(strategy or {})}
+    run_history: list[dict] = prior["run_history"]
+    # all_learnings: list of (session, run, text, db_id) tuples
+    all_learnings: list[tuple] = prior["learnings"]
+    session_number: int = prior["session_number"]
+    balance = starting_balance  # caller sets this; does not carry over automatically
+
+    if prior["learnings"]:
+        console.print(
+            f"[dim]Loaded {len(prior['learnings'])} prior learnings and "
+            f"{len(prior['run_history'])} prior runs from DB.[/dim]"
+        )
 
     # ── Browser UI setup ────────────────────────────────────────────────────
     if browser:
         from backtest import ui as bui
+
+        def _do_delete_learning(db_id: str):
+            try:
+                client.table("rht_agent_memory").delete().eq("id", db_id).execute()
+            except Exception:
+                pass
+
         actual_port = bui.start(port)
+        bui.set_delete_callback(_do_delete_learning)
         console.print(f"\n[bold cyan]Browser UI:[/bold cyan] http://localhost:{actual_port}/")
         console.print("[dim]Opening browser… (keep this terminal running)[/dim]\n")
         time.sleep(0.4)
@@ -508,29 +822,43 @@ def run_simulator(
             from backtest import ui as bui
             bui.push_event(payload)
 
+    # Replay prior learnings into browser UI so the feed is populated on load
+    if browser and all_learnings:
+        for entry in all_learnings:
+            s, r, text, db_id = entry
+            push({"type": "learning", "text": text, "session_number": s, "run_number": r, "db_id": db_id})
+
     sim_state = {
         "run_number": 1,
         "total_runs": num_runs,
+        "session_number": session_number,
         "current_day": "—",
         "status": "Starting...",
         "balance": balance,
         "start_balance": starting_balance,
         "balance_history": [balance],
         "strategy_config": current_config,
-        "run_history": [],
-        "all_learnings": [],
+        "run_history": run_history,
+        "all_learnings": list(all_learnings),  # seed feed with prior learnings from DB
     }
 
     with Live(_render_sim(sim_state), refresh_per_second=10, screen=not browser) as live:
 
         for run_idx in range(num_runs):
             run_number = run_idx + 1
+            balance = starting_balance  # each run is independent — reset to starting balance
             sim_state["run_number"] = run_number
             sim_state["strategy_config"] = current_config
             sim_state["status"] = f"Creating run {run_number}..."
             live.update(_render_sim(sim_state))
 
             run_name = f"Sim Run {run_number} — {start_date} → {end_date}"
+
+            # Pre-load all OHLCV + sentiment into memory for this run (eliminates per-day DB queries)
+            sim_state["status"] = f"Run {run_number}: loading market data into memory…"
+            live.update(_render_sim(sim_state))
+            engine.warm_cache(tickers, start_date, end_date)
+
             run_id = engine._create_run(
                 run_name, "", tickers, start_date, end_date, balance, current_config
             )
@@ -769,6 +1097,8 @@ def run_simulator(
             run_record = client.table("rht_backtest_runs").select("*").eq("id", run_id).limit(1).execute()
             run_data = run_record.data[0] if run_record.data else {}
             run_data["strategy_config"] = current_config
+            # Attach the balance history so shape-distance comparison can use it
+            run_data["balance_history"] = sim_state.get("balance_history", [])
             run_history.append(run_data)
 
             # Extract learnings
@@ -777,20 +1107,23 @@ def run_simulator(
 
             push({"type": "run_complete", "run": run_data})
 
-            # Persist learnings to DB + file
+            # Persist learnings to DB + feed
             for learning in learnings:
-                all_learnings.append((run_number, learning))
-                push({"type": "learning", "text": learning, "run_number": run_number})
+                db_id = None
                 try:
-                    client.table("rht_agent_memory").insert({
+                    res = client.table("rht_agent_memory").insert({
                         "agent_name": "simulator",
                         "memory_type": "learning",
-                        "content": f"[Sim Run {run_number}] {learning}",
+                        "content": f"[Session {session_number} · Run {run_number}] {learning}",
                         "session_id": None,
                         "tags": ["simulator", "strategy_learning"],
                     }).execute()
+                    db_id = res.data[0]["id"] if res.data else None
                 except Exception:
                     pass
+                all_learnings.append((session_number, run_number, learning, db_id))
+                push({"type": "learning", "text": learning,
+                      "session_number": session_number, "run_number": run_number, "db_id": db_id})
 
             sim_state["run_history"] = run_history
             sim_state["all_learnings"] = all_learnings
@@ -824,6 +1157,7 @@ def run_simulator(
         time.sleep(3)
 
     # Print summary outside Live context
+    session_runs = [r for r in run_history if r.get("balance_history")]
     console.print("\n[bold cyan]═══ Simulation Summary ═══[/bold cyan]")
     best = max(run_history, key=lambda r: r.get("total_return_pct", 0)) if run_history else {}
     console.print(f"  Best run: {best.get('total_return_pct', 0):+.2f}% | "
@@ -832,10 +1166,44 @@ def run_simulator(
     console.print(f"  Goal progress: {balance/TARGET_BALANCE*100:.2f}% of $1M")
     console.print(f"\n  [dim]All {num_runs} run IDs stored in rht_backtest_runs[/dim]")
 
+    # ── Post-run shape comparison ──────────────────────────────────────────
+    if len(session_runs) >= 2:
+        shape = compare_run_shapes(session_runs)
+        console.print("\n[bold cyan]═══ Equity Curve Shape Analysis ═══[/bold cyan]")
+        mean_d = shape["mean_distance"]
+        if mean_d < 0.04:
+            diagnosis = "[red]STUCK[/red] — curves nearly identical, strategy not exploring"
+        elif mean_d < 0.10:
+            diagnosis = "[yellow]LOW VARIANCE[/yellow] — minor shape differences, needs more exploration"
+        elif mean_d < 0.20:
+            diagnosis = "[green]HEALTHY[/green] — meaningful shape variation between runs"
+        else:
+            diagnosis = "[bold green]HIGH VARIANCE[/bold green] — strong exploration, diverse strategies"
+        console.print(f"  Mean pairwise curve distance: [bold]{mean_d:.4f}[/bold]  {diagnosis}")
+        console.print(f"  Min distance (most similar pair): {shape['min_distance']:.4f}")
+        console.print(f"  Max distance (most divergent pair): {shape['max_distance']:.4f}")
+
+        # Identify which params changed the most across runs
+        if len(session_runs) >= 2:
+            import numpy as np
+            param_variance = {}
+            for key in PARAM_BOUNDS:
+                vals = [r.get("strategy_config", {}).get(key) for r in session_runs if r.get("strategy_config", {}).get(key) is not None]
+                if vals:
+                    param_variance[key] = round(float(np.std(vals)), 4)
+            sorted_params = sorted(param_variance.items(), key=lambda x: x[1], reverse=True)
+            console.print("\n  [dim]Parameter variance across runs (higher = more exploration):[/dim]")
+            for k, v in sorted_params:
+                bar = "█" * min(20, int(v * 100))
+                console.print(f"    {k:<30} σ={v:.4f}  {bar}")
+
+        push({"type": "shape_analysis", "shape": shape, "diagnosis": diagnosis.replace("[red]","").replace("[/red]","").replace("[yellow]","").replace("[/yellow]","").replace("[green]","").replace("[/green]","").replace("[bold green]","").replace("[bold]","").replace("[/bold]","")})
+
     if all_learnings:
         console.print("\n[bold cyan]═══ Key Learnings ═══[/bold cyan]")
-        for run_n_l, learning in all_learnings[-10:]:
-            console.print(f"  [cyan][Run {run_n_l}][/cyan] {learning}")
+        for entry in all_learnings[-10:]:
+            s, r, text = entry[0], entry[1], entry[2]
+            console.print(f"  [cyan][S{s}·R{r}][/cyan] {text}")
 
     return run_history
 
@@ -862,13 +1230,13 @@ Speed guide:
         """,
     )
     parser.add_argument("--runs", type=int, default=3, help="Number of simulation runs (default 3)")
-    parser.add_argument("--speed", type=float, default=20.0,
-                        help="Days per second (default 20, 0=unlimited)")
+    parser.add_argument("--speed", type=float, default=0.0,
+                        help="Days per second (default 0=unlimited, use e.g. --speed 10 to slow down)")
     parser.add_argument("--balance", type=float, default=5000.0, help="Starting balance per run")
     parser.add_argument("--tickers", nargs="+", default=None,
-                        help="Tickers to use (default: 20-stock universe)")
+                        help="Override ticker list (default: full Russell 1000 universe)")
     parser.add_argument("--sp500", action="store_true",
-                        help="Use full S&P 500 ticker list instead of default universe")
+                        help="(Deprecated — Russell 1000 is now the default)")
     parser.add_argument("--start", default="2021-01-01", help="Start date YYYY-MM-DD")
     parser.add_argument("--end", default="2023-12-31", help="End date YYYY-MM-DD")
     parser.add_argument("--seed", action="store_true", help="Seed historical data first")
@@ -876,18 +1244,27 @@ Speed guide:
     parser.add_argument("--browser", action="store_true",
                         help="Launch live browser UI instead of terminal Rich display")
     parser.add_argument("--port", type=int, default=7723, help="Port for browser UI server (default 7723)")
+    parser.add_argument("--clear-learnings", action="store_true",
+                        help="Wipe all accumulated simulator learnings from the DB before running")
     args = parser.parse_args()
 
     start = date.fromisoformat(args.start)
     end = date.fromisoformat(args.end)
 
-    if args.sp500:
-        chosen_tickers = SP500_TICKERS
-        console.print(f"[bold cyan]Using S&P 500 universe:[/bold cyan] {len(SP500_TICKERS)} tickers")
-    elif args.tickers:
+    if args.tickers:
         chosen_tickers = args.tickers
+    elif args.sp500:
+        chosen_tickers = SP500_TICKERS
     else:
-        chosen_tickers = TICKERS
+        chosen_tickers = SP500_TICKERS  # Russell 1000 is the default universe
+    console.print(f"[bold cyan]Ticker universe:[/bold cyan] {len(chosen_tickers)} tickers")
+
+    if args.clear_learnings:
+        _client = create_client(
+            os.environ["SUPABASE_URL"],
+            os.environ["SUPABASE_SERVICE_KEY"],
+        )
+        clear_learnings(_client)
 
     if args.seed:
         console.print(f"\n[bold cyan]Seeding historical data[/bold cyan]  {args.start} → {args.end}")

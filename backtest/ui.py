@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 _event_queue: queue.Queue = queue.Queue()
 _server: HTTPServer | None = None
 _port: int = 0
+_delete_callback = None  # set by simulator: fn(db_id: str) -> None
 
 
 HTML = r"""<!DOCTYPE html>
@@ -145,13 +146,22 @@ html,body { background:var(--bg); color:var(--text); font-family:var(--sans);
 .learnings-head { display:flex; align-items:center; justify-content:space-between;
                   padding:9px 20px; border-bottom:1px solid var(--brd); }
 .learnings-list { display:flex; flex-direction:column; max-height:180px; overflow-y:auto; }
-.learning-item { padding:9px 20px; border-bottom:1px solid var(--brd); display:flex;
-                 gap:10px; align-items:baseline; animation:learnIn .4s ease; }
+.learning-item { padding:7px 16px; border-bottom:1px solid var(--brd); display:flex;
+                 gap:10px; align-items:center; animation:learnIn .4s ease;
+                 transition:background .15s; }
+.learning-item:hover { background:var(--surf2); }
 @keyframes learnIn { from{opacity:0;background:rgba(200,168,75,.1)} to{opacity:1;background:transparent} }
+@keyframes learnOut { to{opacity:0;max-height:0;padding:0;border:none} }
+.learning-item.removing { animation:learnOut .25s ease forwards; overflow:hidden; }
 .learning-item:last-child { border-bottom:none; }
-.learn-run { font-family:var(--mono); font-size:9px; letter-spacing:.1em;
-             text-transform:uppercase; flex-shrink:0; }
-.learn-text { font-size:11px; color:var(--muted); line-height:1.5; }
+.learn-session { font-family:var(--mono); font-size:9px; letter-spacing:.1em;
+                 text-transform:uppercase; flex-shrink:0; opacity:.7; }
+.learn-text { font-size:11px; color:var(--muted); line-height:1.5; flex:1; }
+.learn-del { background:none; border:none; color:var(--muted2); cursor:pointer;
+             font-size:14px; line-height:1; padding:2px 4px; flex-shrink:0;
+             opacity:0; transition:opacity .15s, color .15s; }
+.learning-item:hover .learn-del { opacity:1; }
+.learn-del:hover { color:var(--neg); }
 
 /* ── footer ── */
 .footer { padding:8px 24px; display:flex; gap:20px; flex-wrap:wrap; }
@@ -516,20 +526,36 @@ function addRunRow(run, num) {
 
 // ── learnings ────────────────────────────────────────────────────────────────
 const LEARN_COLORS = RUN_COLORS;
-function addLearning(runNum, text) {
+function addLearning(sessionNum, runNum, text, dbId) {
   learnCount++;
   document.getElementById('learn-count').textContent = learnCount + ' learnings';
   const list = document.getElementById('learnings-list');
-  // Clear placeholder on first real learning
   if (learnCount === 1) list.innerHTML = '';
-  const color = LEARN_COLORS[(runNum-1) % LEARN_COLORS.length];
+  const color = LEARN_COLORS[((sessionNum || 1) - 1) % LEARN_COLORS.length];
+  const label = sessionNum ? `S${sessionNum}·R${runNum}` : `Run ${runNum}`;
   const div = document.createElement('div');
   div.className = 'learning-item';
+  div.dataset.dbId = dbId || '';
   div.innerHTML = `
-    <span class="learn-run" style="color:${color}">Run ${runNum}</span>
+    <span class="learn-session" style="color:${color}">${label}</span>
     <span class="learn-text">${text}</span>
+    <button class="learn-del" title="Delete this learning" onclick="deleteLearning(this, '${dbId || ''}')">×</button>
   `;
   list.insertBefore(div, list.firstChild);
+}
+
+function deleteLearning(btn, dbId) {
+  const item = btn.closest('.learning-item');
+  item.classList.add('removing');
+  setTimeout(() => item.remove(), 260);
+  learnCount = Math.max(0, learnCount - 1);
+  document.getElementById('learn-count').textContent = learnCount + ' learnings';
+  if (!dbId) return;
+  fetch('/delete-learning', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: dbId }),
+  }).catch(() => {});
 }
 
 // ── legend ───────────────────────────────────────────────────────────────────
@@ -633,7 +659,7 @@ function handleEvent(ev) {
     updateLegend();
 
   } else if (type === 'learning') {
-    addLearning(runCount, data.text);
+    addLearning(data.session_number || runCount, data.run_number || runCount, data.text, data.db_id || null);
 
   } else if (type === 'config_update') {
     renderConfig(data.config, runCount + 1);
@@ -704,9 +730,33 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+    def do_POST(self):
+        if self.path == "/delete-learning":
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length)
+            try:
+                data = json.loads(body)
+                db_id = data.get("id", "")
+                if db_id:
+                    # Delete from Supabase via the simulator's client (injected at start time)
+                    if _delete_callback:
+                        _delete_callback(db_id)
+            except Exception:
+                pass
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+        else:
+            self.send_response(404)
+            self.end_headers()
+
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
 
 
@@ -727,6 +777,12 @@ def open_browser(port: int):
 def push_event(payload: dict):
     """Send an event to all connected browser clients."""
     _event_queue.put(payload)
+
+
+def set_delete_callback(fn):
+    """Register a callable(db_id: str) that deletes a learning from the DB."""
+    global _delete_callback
+    _delete_callback = fn
 
 
 def stop():

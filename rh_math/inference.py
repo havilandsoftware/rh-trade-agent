@@ -40,6 +40,7 @@ UP_THRESH = 0.003      # +0.3%
 
 # Feature column names — must match what _extract_features produces
 FEATURE_NAMES = [
+    # Math strategy signals
     "z_score",
     "sharpe",
     "beta",
@@ -52,11 +53,23 @@ FEATURE_NAMES = [
     "bb_pct_b",
     "eigenvector_score",
     "concentration_score",
+    # Bundle aggregates
     "buy_count",
     "sell_count",
     "avg_buy_conviction",
     "avg_sell_conviction",
     "watchlist_score",
+    # Sentiment
+    "sentiment_score",
+    # Macro regime
+    "vix",
+    "yield_curve",
+    "yield_10y",
+    "usd_index",
+    # Technical context
+    "price_vs_20d_avg",    # how far price is from its 20-day mean
+    "volume_vs_20d_avg",   # volume surge indicator
+    "hold_days_log",       # log(1 + hold_days) — captures LT vs ST position age
 ]
 
 LABEL_MAP = {0: "DOWN", 1: "NEUTRAL", 2: "UP"}
@@ -67,23 +80,51 @@ LABEL_TO_ACTION = {"UP": "BUY", "DOWN": "SELL", "NEUTRAL": "HOLD"}
 # Feature extraction
 # ------------------------------------------------------------------ #
 
-def extract_features_from_bundle(bundle) -> np.ndarray | None:
+def extract_features_from_bundle(bundle, snapshot=None) -> np.ndarray | None:
     """
-    Extract a flat feature vector from a MultiStrategyBundle.
+    Extract a flat feature vector from a MultiStrategyBundle + optional MarketSnapshot.
     Returns None if essential signals are missing (insufficient data).
+    snapshot: the latest MarketSnapshot for the ticker (provides macro/sentiment).
     """
     sigs: dict = {}
     for v in bundle.verdicts:
         sigs.update({f"{v.strategy}__{k}": val for k, val in v.signals.items()})
 
     def _get(key: str, default: float = 0.0) -> float:
-        # Try direct key first, then strategy-prefixed
         if key in sigs:
             return float(sigs[key])
-        for k, v in sigs.items():
+        for k, v_val in sigs.items():
             if k.endswith(f"__{key}"):
-                return float(v) if v is not None else default
+                return float(v_val) if v_val is not None else default
         return default
+
+    # Macro from snapshot
+    macro = {}
+    sentiment_score = 0.5
+    price_vs_20d = 0.0
+    volume_vs_20d = 0.0
+    if snapshot is not None:
+        sent = snapshot.sentiment or {}
+        sentiment_score = float(sent.get("reddit_score", 0.5))
+        m = snapshot.macro or {}
+        if isinstance(m, str):
+            import json
+            try:
+                m = json.loads(m)
+            except Exception:
+                m = {}
+        macro = m
+        # Price relative to 20-day rolling mean
+        history = snapshot.price_history or []
+        if len(history) >= 20:
+            recent_prices = [float(h["price"]) for h in history[-20:]]
+            avg20 = sum(recent_prices) / len(recent_prices)
+            if avg20 > 0:
+                price_vs_20d = (snapshot.price - avg20) / avg20
+            recent_vols = [float(h.get("volume", 0)) for h in history[-20:]]
+            avg_vol20 = sum(recent_vols) / len(recent_vols)
+            if avg_vol20 > 0:
+                volume_vs_20d = (float(snapshot.volume) - avg_vol20) / avg_vol20
 
     try:
         features = [
@@ -104,6 +145,15 @@ def extract_features_from_bundle(bundle) -> np.ndarray | None:
             float(bundle.avg_buy_conviction),
             float(bundle.avg_sell_conviction),
             float(bundle.watchlist_score),
+            # New features
+            sentiment_score,
+            float(macro.get("vix") or 20.0),
+            float(macro.get("yield_curve") or 0.0),
+            float(macro.get("yield_10y") or 4.0),
+            float(macro.get("usd_index") or 100.0),
+            price_vs_20d,
+            volume_vs_20d,
+            0.0,  # hold_days_log — not available at inference time without position context
         ]
         arr = np.array(features, dtype=float)
         if np.any(np.isnan(arr)):
@@ -134,7 +184,7 @@ def load_model():
     return _cached_model
 
 
-def predict(bundle) -> dict | None:
+def predict(bundle, snapshot=None) -> dict | None:
     """
     Run inference on a MultiStrategyBundle. Returns a signal dict or None.
     Dict: {action, conviction, label, probabilities}
@@ -143,7 +193,7 @@ def predict(bundle) -> dict | None:
     if model is None:
         return None
 
-    X = extract_features_from_bundle(bundle)
+    X = extract_features_from_bundle(bundle, snapshot=snapshot)
     if X is None:
         return None
 
@@ -170,32 +220,139 @@ def predict(bundle) -> dict | None:
 # Training (offline, run after seeding backtest data)
 # ------------------------------------------------------------------ #
 
-def build_training_data(client, run_id: str) -> tuple[np.ndarray, np.ndarray]:
+def _build_ohlcv_cache(client, tickers: list[str], start: str, end: str) -> dict:
+    """Bulk-load OHLCV + macro + sentiment for fast per-row lookups during training."""
+    cache: dict[str, dict[str, dict]] = {}
+    page = 1000
+    for ticker in tickers:
+        rows, offset = [], 0
+        while True:
+            r = (client.table("rht_historical_data")
+                 .select("date,close,volume,macro")
+                 .eq("ticker", ticker).gte("date", start).lte("date", end)
+                 .order("date").limit(page).offset(offset).execute())
+            batch = r.data or []
+            rows.extend(batch)
+            if len(batch) < page:
+                break
+            offset += page
+        cache[ticker] = {row["date"]: row for row in rows}
+
+    # Sentiment
+    sent_cache: dict[str, dict[str, float]] = {}
+    for ticker in tickers:
+        rows, offset = [], 0
+        while True:
+            r = (client.table("rht_sentiment_cache")
+                 .select("date,score").eq("ticker", ticker)
+                 .gte("date", start).lte("date", end)
+                 .limit(page).offset(offset).execute())
+            batch = r.data or []
+            rows.extend(batch)
+            if len(batch) < page:
+                break
+            offset += page
+        sent_cache[ticker] = {row["date"]: float(row["score"]) for row in rows}
+
+    return {"ohlcv": cache, "sentiment": sent_cache}
+
+
+def build_training_data(client, run_ids: list[str] | None = None) -> tuple[np.ndarray, np.ndarray]:
     """
-    Build (X, y) from a completed backtest run.
-    X: feature vectors from signal_scores stored in rht_backtest_trades
+    Build (X, y) from one or more completed backtest runs.
+    Uses all runs if run_ids is None (trains on full accumulated history).
+    X: 26-feature vector (strategy signals + macro + sentiment + technical context)
     y: label (0=DOWN, 1=NEUTRAL, 2=UP) based on next-day return
     """
-    # Fetch all approved trades with their signal_scores
-    trades_result = (
-        client.table("rht_backtest_trades")
-        .select("ticker,date,price,signal_scores")
-        .eq("run_id", run_id)
-        .eq("status", "approved")
-        .order("date")
-        .execute()
-    )
-    trades = trades_result.data or []
-    if not trades:
-        raise ValueError(f"No approved trades found for run_id={run_id}")
+    import json
 
-    X_rows = []
-    y_rows = []
+    if run_ids is None:
+        result = (client.table("rht_backtest_runs")
+                  .select("id,tickers,start_date,end_date")
+                  .eq("status", "complete")
+                  .order("completed_at", desc=True)
+                  .limit(50).execute())
+        run_ids = [r["id"] for r in (result.data or [])]
+        if not run_ids:
+            raise ValueError("No completed backtest runs found.")
 
-    for trade in trades:
+    # Fetch trades across all runs
+    all_trades = []
+    tickers_set = set()
+    date_range = [None, None]
+    for rid in run_ids:
+        r = (client.table("rht_backtest_trades")
+             .select("ticker,date,price,signal_scores,hold_days")
+             .eq("run_id", rid).eq("status", "approved")
+             .order("date").execute())
+        trades = r.data or []
+        all_trades.extend(trades)
+        for t in trades:
+            tickers_set.add(t["ticker"])
+            d = t["date"]
+            if date_range[0] is None or d < date_range[0]:
+                date_range[0] = d
+            if date_range[1] is None or d > date_range[1]:
+                date_range[1] = d
+
+    if not all_trades:
+        raise ValueError(f"No approved trades found for run_ids={run_ids}")
+
+    print(f"  Building cache for {len(tickers_set)} tickers, {date_range[0]} → {date_range[1]}")
+    data_cache = _build_ohlcv_cache(client, list(tickers_set), date_range[0] or "", date_range[1] or "")
+    ohlcv = data_cache["ohlcv"]
+    sentiment = data_cache["sentiment"]
+
+    X_rows, y_rows = [], []
+
+    for trade in all_trades:
         sigs = trade.get("signal_scores") or {}
         if not sigs:
             continue
+
+        ticker = trade["ticker"]
+        trade_date = trade["date"]
+
+        # Next-day price — look in cache
+        ticker_cache = ohlcv.get(ticker, {})
+        sorted_dates = sorted(ticker_cache.keys())
+        future_dates = [d for d in sorted_dates if d > trade_date]
+        if not future_dates:
+            continue
+        next_row = ticker_cache[future_dates[0]]
+        current_price = float(trade.get("price") or 0)
+        next_price = float(next_row.get("close") or 0)
+        if current_price <= 0 or next_price <= 0:
+            continue
+
+        # Macro from current date row
+        cur_row = ticker_cache.get(trade_date, {})
+        macro = cur_row.get("macro") or {}
+        if isinstance(macro, str):
+            try:
+                macro = json.loads(macro)
+            except Exception:
+                macro = {}
+
+        # Sentiment
+        sent_score = sentiment.get(ticker, {}).get(trade_date, 0.5)
+
+        # Price relative to 20-day rolling mean (use sorted cache)
+        prior_dates = [d for d in sorted_dates if d <= trade_date][-20:]
+        prior_prices = [float(ticker_cache[d]["close"]) for d in prior_dates if ticker_cache[d].get("close")]
+        price_vs_20d = 0.0
+        volume_vs_20d = 0.0
+        if len(prior_prices) >= 5:
+            avg20 = sum(prior_prices) / len(prior_prices)
+            if avg20 > 0:
+                price_vs_20d = (current_price - avg20) / avg20
+            prior_vols = [float(ticker_cache[d].get("volume") or 0) for d in prior_dates]
+            avg_vol20 = sum(prior_vols) / len(prior_vols) if prior_vols else 0
+            cur_vol = float(cur_row.get("volume") or 0)
+            if avg_vol20 > 0:
+                volume_vs_20d = (cur_vol - avg_vol20) / avg_vol20
+
+        hold_days = float(trade.get("hold_days") or 0)
 
         try:
             features = [
@@ -216,6 +373,15 @@ def build_training_data(client, run_id: str) -> tuple[np.ndarray, np.ndarray]:
                 float(sigs.get("avg_buy_conviction", 0.0) or 0.0),
                 float(sigs.get("avg_sell_conviction", 0.0) or 0.0),
                 float(sigs.get("watchlist_score", 0.5) or 0.5),
+                # Enriched features
+                sent_score,
+                float(macro.get("vix") or 20.0),
+                float(macro.get("yield_curve") or 0.0),
+                float(macro.get("yield_10y") or 4.0),
+                float(macro.get("usd_index") or 100.0),
+                price_vs_20d,
+                volume_vs_20d,
+                float(np.log1p(hold_days)),
             ]
         except (TypeError, ValueError):
             continue
@@ -224,123 +390,94 @@ def build_training_data(client, run_id: str) -> tuple[np.ndarray, np.ndarray]:
         if np.any(np.isnan(arr)):
             arr = np.nan_to_num(arr, nan=0.0)
 
-        # Fetch next-day price for labeling
-        ticker = trade["ticker"]
-        trade_date = trade["date"]
-        next_price_result = (
-            client.table("rht_historical_data")
-            .select("date,close")
-            .eq("ticker", ticker)
-            .gt("date", trade_date)
-            .order("date")
-            .limit(1)
-            .execute()
-        )
-        if not next_price_result.data:
-            continue
-
-        current_price = float(trade.get("price") or 0)
-        next_price = float(next_price_result.data[0]["close"] or 0)
-        if current_price <= 0 or next_price <= 0:
-            continue
-
         ret = (next_price - current_price) / current_price
-        if ret < DOWN_THRESH:
-            label = 0  # DOWN
-        elif ret > UP_THRESH:
-            label = 2  # UP
-        else:
-            label = 1  # NEUTRAL
-
+        label = 0 if ret < DOWN_THRESH else (2 if ret > UP_THRESH else 1)
         X_rows.append(arr)
         y_rows.append(label)
 
     if not X_rows:
-        raise ValueError("No valid training samples could be built from this run")
+        raise ValueError("No valid training samples could be built.")
 
     return np.array(X_rows), np.array(y_rows)
 
 
 def train(client, run_id: str | None = None) -> dict:
     """
-    Train the inference model from a backtest run.
-    Returns training metrics: accuracy, n_samples, class_distribution.
+    Train the inference model from ALL completed backtest runs (or a specific one).
+    Uses HistGradientBoosting with early stopping — faster and handles larger datasets.
     """
-    from sklearn.ensemble import GradientBoostingClassifier
+    from sklearn.ensemble import HistGradientBoostingClassifier
     from sklearn.model_selection import cross_val_score
     from sklearn.preprocessing import StandardScaler
     from sklearn.pipeline import Pipeline
+    import json
     import joblib
 
-    # Resolve run_id: use most recent completed run if not specified
-    if run_id is None:
-        result = (
-            client.table("rht_backtest_runs")
-            .select("id,name,completed_at")
-            .eq("status", "complete")
-            .order("completed_at", desc=True)
-            .limit(1)
-            .execute()
-        )
-        if not result.data:
-            raise ValueError("No completed backtest runs found. Run a backtest first.")
-        run_id = result.data[0]["id"]
-        run_name = result.data[0]["name"]
-        print(f"Using most recent run: {run_name} ({run_id})")
+    run_ids = [run_id] if run_id else None
+    if not run_id:
+        result = (client.table("rht_backtest_runs")
+                  .select("id,name,completed_at").eq("status", "complete")
+                  .order("completed_at", desc=True).limit(50).execute())
+        run_ids = [r["id"] for r in (result.data or [])]
+        run_name = f"all {len(run_ids)} runs"
+        print(f"Training on {len(run_ids)} completed runs")
     else:
         run_name = run_id
+        run_ids = [run_id]
+        print(f"Training on run {run_id}")
 
-    print(f"Building training data from run {run_id}...")
-    X, y = build_training_data(client, run_id)
+    X, y = build_training_data(client, run_ids)
     n = len(X)
-    print(f"  {n} training samples")
+    print(f"  {n} training samples, {X.shape[1]} features")
 
     if n < 30:
-        raise ValueError(f"Too few samples ({n}) for reliable training. Need 30+. Run a longer backtest.")
+        raise ValueError(f"Too few samples ({n}). Need 30+.")
 
-    # Count class distribution
     unique, counts = np.unique(y, return_counts=True)
     class_dist = {LABEL_MAP[int(u)]: int(c) for u, c in zip(unique, counts)}
     print(f"  Class distribution: {class_dist}")
 
-    # Pipeline: scale then gradient boost
+    # HistGradientBoosting handles mixed feature scales natively (no scaler needed)
+    # and is 10-100x faster than GradientBoostingClassifier on large datasets
     model = Pipeline([
         ("scaler", StandardScaler()),
-        ("clf", GradientBoostingClassifier(
-            n_estimators=100,
-            max_depth=3,
-            learning_rate=0.1,
-            subsample=0.8,
+        ("clf", HistGradientBoostingClassifier(
+            max_iter=300,
+            max_depth=5,
+            learning_rate=0.05,
+            min_samples_leaf=20,
+            l2_regularization=0.1,
+            early_stopping=True,
+            validation_fraction=0.1,
+            n_iter_no_change=15,
             random_state=42,
         )),
     ])
 
-    # Cross-validation accuracy
-    cv_scores = cross_val_score(model, X, y, cv=min(5, n // 10), scoring="accuracy")
+    cv_folds = min(5, max(2, n // 50))
+    cv_scores = cross_val_score(model, X, y, cv=cv_folds, scoring="accuracy")
     cv_accuracy = float(np.mean(cv_scores))
     print(f"  CV accuracy: {cv_accuracy:.3f} (±{float(np.std(cv_scores)):.3f})")
 
-    # Train on full dataset
     model.fit(X, y)
 
     MODEL_PATH.parent.mkdir(exist_ok=True)
     joblib.dump(model, MODEL_PATH)
 
-    # Save metadata
-    import json
     meta = {
         "trained_at": datetime.now(timezone.utc).isoformat(),
-        "run_id": run_id,
+        "run_ids": run_ids,
         "run_name": run_name,
         "n_samples": n,
+        "n_features": int(X.shape[1]),
         "cv_accuracy": round(cv_accuracy, 4),
         "class_distribution": class_dist,
         "feature_names": FEATURE_NAMES,
-        "model": "GradientBoostingClassifier",
+        "model": "HistGradientBoostingClassifier",
         "thresholds": {"up": UP_THRESH, "down": DOWN_THRESH},
     }
-    META_PATH.write_text(json.dumps(meta, indent=2))
-
+    import json as _json
+    META_PATH.write_text(_json.dumps(meta, indent=2))
     print(f"  Model saved to {MODEL_PATH}")
     return meta
 
