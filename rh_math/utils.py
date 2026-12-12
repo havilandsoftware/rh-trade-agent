@@ -35,3 +35,21 @@ def safe_returns(prices: list[float]) -> np.ndarray:
     mask = denom != 0
     ret = np.where(mask, np.diff(arr) / np.where(mask, denom, 1.0), 0.0)
     return ret
+
+
+def cap_position_value(
+    equity: float,
+    held_value: float,
+    proposed_value: float,
+    max_symbol_pct: float = 0.10,
+) -> float:
+    """Trim a proposed buy so one symbol never exceeds ``max_symbol_pct`` of equity.
+
+    ``held_value`` is what the account already holds in the symbol. Returns the
+    largest buy value (never negative, never above ``proposed_value``) that keeps
+    ``held_value + buy`` at or under the cap.
+    """
+    if equity <= 0 or proposed_value <= 0 or max_symbol_pct <= 0:
+        return 0.0
+    room = equity * max_symbol_pct - max(held_value, 0.0)
+    return float(min(proposed_value, max(room, 0.0)))
